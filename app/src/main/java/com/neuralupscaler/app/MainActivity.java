@@ -1,0 +1,772 @@
+package com.neuralupscaler.app;
+
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
+import android.database.Cursor;
+import android.net.Uri;
+import android.opengl.GLSurfaceView;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.OpenableColumns;
+import android.util.DisplayMetrics;
+import android.view.GestureDetector;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.OrientationEventListener;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.Format;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.common.Tracks;
+import androidx.media3.common.TrackSelectionOverride;
+import androidx.media3.common.TrackSelectionParameters;
+import androidx.media3.common.VideoSize;
+import androidx.media3.common.text.Cue;
+import androidx.media3.common.text.CueGroup;
+import androidx.media3.exoplayer.ExoPlayer;
+
+import com.google.android.material.bottomsheet.BottomSheetBehavior;
+import com.google.android.material.bottomsheet.BottomSheetDialog;
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.button.MaterialButtonToggleGroup;
+import com.google.android.material.chip.Chip;
+import com.google.android.material.chip.ChipGroup;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.progressindicator.CircularProgressIndicator;
+import com.google.android.material.slider.Slider;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+public class MainActivity extends AppCompatActivity implements UpscaleRenderer.Callback {
+
+    private static final String SAMPLE_URL = "https://www.w3schools.com/html/mov_bbb.mp4";
+    private static final int REQ_VIDEO = 1, REQ_SUBS = 2;
+    private static final int[] RES_H = {0, 1080, 1440, 2160, 4320};
+    private static final String[] RES_NAMES = {"Screen", "1080p", "1440p", "4K", "8K"};
+    private static final float[] SPEEDS = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
+    private static final String[] ASPECTS = {"Fit", "Fill", "Stretch"};
+    private static final String[] MODE_NAMES = {"Off (bilinear)", "Bicubic", "Snapdragon GSR"};
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private SharedPreferences prefs;
+    private ExoPlayer player;
+    private GLSurfaceView glView;
+    private UpscaleRenderer renderer;
+
+    // views
+    private LinearLayout rootLayout;
+    private FrameLayout playerFrame, videoBox, controls;
+    private ScrollView settingsScroll;
+    private View emptyState;
+    private TextView subtitleText, seekHint, titleText, posText, durText, pipelineInfo, sharpLabel;
+    private CircularProgressIndicator spinner;
+    private Slider seekSlider, sharpSlider;
+    private MaterialButton playPauseBtn, settingsBtn, speedBtn, aspectBtn, ccBtn, fsBtn, audioBtn, subsBtn;
+    private MaterialButtonToggleGroup algoGroup;
+    private MaterialButton algoGsrBtn;
+    private ChipGroup resGroup, speedGroup;
+    private final List<Integer> resIds = new ArrayList<>(), speedIds = new ArrayList<>();
+
+    // state
+    private int modeIndex = UpscaleRenderer.MODE_GSR, resIndex = 0, sharpPct = 80, aspectMode = 0, speedIndex = 2;
+    private boolean fullscreen, scrubbing, syncing, gsrSupported, glInfoShown, sheetShowing, hasMedia;
+    private int srcW, srcH;
+    private float srcPar = 1f;
+    private long sliderMax = -1;
+    private int viewW, viewH, containerW, containerH;
+    private String glRenderer = "";
+    private String gsrError;
+    private int lockTarget = 0; // 0 none, 1 landscape, 2 portrait
+    private OrientationEventListener orientationListener;
+    private BottomSheetDialog sheet;
+
+    private final Runnable tick = new Runnable() {
+        @Override public void run() { updateProgress(); handler.postDelayed(this, 250); }
+    };
+    private final Runnable hideControls = new Runnable() {
+        @Override public void run() {
+            if (player != null && player.isPlaying() && !scrubbing) controls.setVisibility(View.GONE);
+        }
+    };
+
+    // ================================================================= lifecycle
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        prefs = getSharedPreferences("settings", MODE_PRIVATE);
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams a = getWindow().getAttributes();
+            a.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(a);
+        }
+        setContentView(R.layout.activity_main);
+        bindViews();
+        loadSettings();
+
+        glView.setEGLContextClientVersion(3);
+        renderer = new UpscaleRenderer(this, glView, this);
+        glView.setRenderer(renderer);
+        glView.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
+
+        createPlayer();
+        setupControls();
+        setupSettingsPanel();
+        applySettingsToRenderer();
+
+        playerFrame.addOnLayoutChangeListener((v, l, t, r, bt, ol, ot, or, ob) -> {
+            int w = r - l, h = bt - t;
+            if (w > 0 && h > 0 && (w != containerW || h != containerH)) {
+                containerW = w; containerH = h;
+                layoutVideo();
+            }
+        });
+
+        orientationListener = new OrientationEventListener(this) {
+            @Override public void onOrientationChanged(int deg) {
+                if (lockTarget == 0 || deg == ORIENTATION_UNKNOWN) return;
+                boolean land = (deg > 60 && deg < 120) || (deg > 240 && deg < 300);
+                boolean port = deg < 30 || deg > 330 || (deg > 150 && deg < 210);
+                if ((lockTarget == 1 && land) || (lockTarget == 2 && port)) {
+                    lockTarget = 0;
+                    setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                }
+            }
+        };
+
+        applyLayoutMode();
+        if (!handleIntent(getIntent())) resumeLast();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIntent(intent);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        glView.onResume();
+        handler.post(tick);
+        if (orientationListener.canDetectOrientation()) orientationListener.enable();
+    }
+
+    @Override protected void onPause() {
+        handler.removeCallbacks(tick);
+        orientationListener.disable();
+        saveLast();
+        saveSettings();
+        if (player != null) { player.pause(); player.clearVideoSurface(); }
+        glView.onPause();
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        if (player != null) { player.release(); player = null; }
+        super.onDestroy();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyLayoutMode();
+    }
+
+    // ================================================================= setup
+
+    private void bindViews() {
+        rootLayout = findViewById(R.id.rootLayout);
+        playerFrame = findViewById(R.id.playerFrame);
+        videoBox = findViewById(R.id.videoBox);
+        glView = findViewById(R.id.glView);
+        controls = findViewById(R.id.controls);
+        settingsScroll = findViewById(R.id.settingsScroll);
+        emptyState = findViewById(R.id.emptyState);
+        subtitleText = findViewById(R.id.subtitleText);
+        seekHint = findViewById(R.id.seekHint);
+        titleText = findViewById(R.id.titleText);
+        posText = findViewById(R.id.posText);
+        durText = findViewById(R.id.durText);
+        pipelineInfo = findViewById(R.id.pipelineInfo);
+        sharpLabel = findViewById(R.id.sharpLabel);
+        spinner = findViewById(R.id.spinner);
+        seekSlider = findViewById(R.id.seekSlider);
+        sharpSlider = findViewById(R.id.sharpSlider);
+        playPauseBtn = findViewById(R.id.playPauseBtn);
+        settingsBtn = findViewById(R.id.settingsBtn);
+        speedBtn = findViewById(R.id.speedBtn);
+        aspectBtn = findViewById(R.id.aspectBtn);
+        ccBtn = findViewById(R.id.ccBtn);
+        fsBtn = findViewById(R.id.fsBtn);
+        audioBtn = findViewById(R.id.audioBtn);
+        subsBtn = findViewById(R.id.subsBtn);
+        algoGroup = findViewById(R.id.algoGroup);
+        algoGsrBtn = findViewById(R.id.algoGsr);
+        resGroup = findViewById(R.id.resGroup);
+        speedGroup = findViewById(R.id.speedGroup);
+    }
+
+    private void createPlayer() {
+        player = new ExoPlayer.Builder(this).build();
+        player.setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true);
+        player.setHandleAudioBecomingNoisy(true);
+        player.addListener(new Player.Listener() {
+            @Override public void onIsPlayingChanged(boolean isPlaying) {
+                glView.setKeepScreenOn(isPlaying);
+                updatePlayButton();
+                scheduleHide();
+            }
+            @Override public void onPlaybackStateChanged(int state) {
+                spinner.setVisibility(state == Player.STATE_BUFFERING ? View.VISIBLE : View.GONE);
+                updatePlayButton();
+                if (state == Player.STATE_ENDED) showControls();
+            }
+            @Override public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) { updatePlayButton(); }
+            @Override public void onVideoSizeChanged(VideoSize vs) {
+                srcW = vs.width; srcH = vs.height;
+                srcPar = vs.pixelWidthHeightRatio > 0 ? vs.pixelWidthHeightRatio : 1f;
+                renderer.setSourceSize(srcW, srcH);
+                applyLayoutMode();
+            }
+            @Override public void onCues(CueGroup cueGroup) {
+                StringBuilder sb = new StringBuilder();
+                for (Cue c : cueGroup.cues) {
+                    if (c.text != null) { if (sb.length() > 0) sb.append('\n'); sb.append(c.text); }
+                }
+                if (sb.length() == 0) subtitleText.setVisibility(View.GONE);
+                else { subtitleText.setText(sb); subtitleText.setVisibility(View.VISIBLE); }
+            }
+            @Override public void onTracksChanged(Tracks tracks) {
+                boolean on = tracks.isTypeSelected(C.TRACK_TYPE_TEXT);
+                ccBtn.setTextColor(on ? 0xFF4DE1F5 : 0xFFFFFFFF);
+                if (!on) subtitleText.setVisibility(View.GONE);
+            }
+            @Override public void onPlayerError(PlaybackException e) {
+                Toast.makeText(MainActivity.this, "Playback error: " + e.getErrorCodeName(), Toast.LENGTH_LONG).show();
+            }
+        });
+        player.setPlaybackSpeed(SPEEDS[speedIndex]);
+    }
+
+    private void setupControls() {
+        playPauseBtn.setOnClickListener(v -> { togglePlay(); scheduleHide(); });
+        findViewById(R.id.rewindBtn).setOnClickListener(v -> seekBy(-10000));
+        findViewById(R.id.forwardBtn).setOnClickListener(v -> seekBy(10000));
+        speedBtn.setOnClickListener(v -> { setSpeed((speedIndex + 1) % SPEEDS.length); scheduleHide(); });
+        aspectBtn.setOnClickListener(v -> { aspectMode = (aspectMode + 1) % ASPECTS.length; aspectBtn.setText(ASPECTS[aspectMode]); layoutVideo(); scheduleHide(); });
+        ccBtn.setOnClickListener(v -> showTrackDialog(C.TRACK_TYPE_TEXT));
+        fsBtn.setOnClickListener(v -> toggleFullscreen());
+        settingsBtn.setOnClickListener(v -> showSettingsSheet());
+        settingsScroll.findViewById(R.id.neuralLabBtn).setOnClickListener(v -> startActivity(new Intent(this, NeuralLabActivity.class)));
+        findViewById(R.id.emptyOpen).setOnClickListener(v -> pick("video/*", REQ_VIDEO));
+        findViewById(R.id.emptySample).setOnClickListener(v -> openUri(Uri.parse(SAMPLE_URL), true, 0));
+        aspectBtn.setText(ASPECTS[aspectMode]);
+        speedBtn.setText(speedLabel(SPEEDS[speedIndex]));
+
+        seekSlider.addOnChangeListener((s, value, fromUser) -> {
+            if (fromUser) { posText.setText(fmt((long) value)); }
+        });
+        seekSlider.addOnSliderTouchListener(new Slider.OnSliderTouchListener() {
+            @Override public void onStartTrackingTouch(Slider slider) { scrubbing = true; handler.removeCallbacks(hideControls); }
+            @Override public void onStopTrackingTouch(Slider slider) {
+                player.seekTo((long) slider.getValue());
+                scrubbing = false;
+                scheduleHide();
+            }
+        });
+
+        final GestureDetector gd = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent e) { return true; }
+            @Override public boolean onSingleTapConfirmed(MotionEvent e) {
+                if (!hasMedia) return true;
+                if (controls.getVisibility() == View.VISIBLE) controls.setVisibility(View.GONE);
+                else showControls();
+                return true;
+            }
+            @Override public boolean onDoubleTap(MotionEvent e) {
+                if (!hasMedia) return true;
+                seekBy(e.getX() < playerFrame.getWidth() / 2f ? -10000 : 10000);
+                return true;
+            }
+        });
+        playerFrame.setOnTouchListener((v, e) -> gd.onTouchEvent(e));
+    }
+
+    private void setupSettingsPanel() {
+        // algorithm
+        algoGroup.addOnButtonCheckedListener((group, checkedId, isChecked) -> {
+            if (!isChecked || syncing) return;
+            int idx = checkedId == R.id.algoOff ? UpscaleRenderer.MODE_BILINEAR
+                    : checkedId == R.id.algoCubic ? UpscaleRenderer.MODE_BICUBIC : UpscaleRenderer.MODE_GSR;
+            if (idx == UpscaleRenderer.MODE_GSR && !gsrSupported) {
+                Toast.makeText(this, gsrError != null ? "GSR unavailable: " + gsrError : "GSR unavailable", Toast.LENGTH_LONG).show();
+                syncSettingsUi();
+                return;
+            }
+            modeIndex = idx;
+            renderer.setMode(modeIndex);
+            saveSettings();
+        });
+
+        // output resolution chips
+        for (int i = 0; i < RES_NAMES.length; i++) {
+            Chip chip = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, resGroup, false);
+            chip.setText(RES_NAMES[i]);
+            int id = View.generateViewId();
+            chip.setId(id);
+            resIds.add(id);
+            resGroup.addView(chip);
+        }
+        resGroup.setOnCheckedStateChangeListener((group, ids) -> {
+            if (syncing || ids.isEmpty()) return;
+            resIndex = resIds.indexOf(ids.get(0));
+            if (resIndex < 0) resIndex = 0;
+            if (RES_H[resIndex] >= 4320) {
+                Toast.makeText(this, "8K output is very demanding on the GPU", Toast.LENGTH_SHORT).show();
+            }
+            applyOutputSize();
+            saveSettings();
+        });
+
+        // sharpness
+        sharpSlider.addOnChangeListener((s, value, fromUser) -> {
+            sharpPct = Math.round(value);
+            sharpLabel.setText(sharpPct + "%");
+            renderer.setSharpness(sharpPct / 100f);
+        });
+
+        // speed chips
+        for (int i = 0; i < SPEEDS.length; i++) {
+            Chip chip = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, speedGroup, false);
+            chip.setText(speedLabel(SPEEDS[i]));
+            int id = View.generateViewId();
+            chip.setId(id);
+            speedIds.add(id);
+            speedGroup.addView(chip);
+        }
+        speedGroup.setOnCheckedStateChangeListener((group, ids) -> {
+            if (syncing || ids.isEmpty()) return;
+            int idx = speedIds.indexOf(ids.get(0));
+            if (idx >= 0) setSpeed(idx);
+        });
+
+        subsBtn.setOnClickListener(v -> showTrackDialog(C.TRACK_TYPE_TEXT));
+        audioBtn.setOnClickListener(v -> showTrackDialog(C.TRACK_TYPE_AUDIO));
+        findViewById(R.id.openBtn).setOnClickListener(v -> pick("video/*", REQ_VIDEO));
+        findViewById(R.id.urlBtn).setOnClickListener(v -> showUrlDialog());
+        syncSettingsUi();
+    }
+
+    private void syncSettingsUi() {
+        syncing = true;
+        int algoId = modeIndex == UpscaleRenderer.MODE_BILINEAR ? R.id.algoOff
+                : modeIndex == UpscaleRenderer.MODE_BICUBIC ? R.id.algoCubic : R.id.algoGsr;
+        algoGroup.check(algoId);
+        resGroup.check(resIds.get(resIndex));
+        speedGroup.check(speedIds.get(speedIndex));
+        sharpSlider.setValue(sharpPct);
+        sharpLabel.setText(sharpPct + "%");
+        algoGsrBtn.setEnabled(true);
+        algoGsrBtn.setAlpha(gsrSupported || !glInfoShown ? 1f : 0.45f);
+        syncing = false;
+    }
+
+    private void applySettingsToRenderer() {
+        renderer.setMode(modeIndex);
+        renderer.setSharpness(sharpPct / 100f);
+    }
+
+    // ================================================================= settings persistence
+
+    private void loadSettings() {
+        modeIndex = prefs.getInt("mode", UpscaleRenderer.MODE_GSR);
+        resIndex = Math.max(0, Math.min(RES_H.length - 1, prefs.getInt("res", 0)));
+        sharpPct = prefs.getInt("sharp", 80);
+        aspectMode = Math.max(0, Math.min(2, prefs.getInt("aspect", 0)));
+        speedIndex = Math.max(0, Math.min(SPEEDS.length - 1, prefs.getInt("speed", 2)));
+    }
+
+    private void saveSettings() {
+        prefs.edit().putInt("mode", modeIndex).putInt("res", resIndex).putInt("sharp", sharpPct)
+                .putInt("aspect", aspectMode).putInt("speed", speedIndex).apply();
+    }
+
+    private void saveLast() {
+        if (player == null || player.getCurrentMediaItem() == null || player.getCurrentMediaItem().localConfiguration == null) return;
+        prefs.edit().putString("lastUri", player.getCurrentMediaItem().localConfiguration.uri.toString())
+                .putLong("lastPos", player.getCurrentPosition()).apply();
+    }
+
+    private void resumeLast() {
+        String u = prefs.getString("lastUri", null);
+        if (u == null) return;
+        long pos = prefs.getLong("lastPos", 0);
+        openUri(Uri.parse(u), false, pos);
+    }
+
+    private boolean handleIntent(Intent intent) {
+        if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
+            openUri(intent.getData(), true, 0);
+            return true;
+        }
+        return false;
+    }
+
+    // ================================================================= playback
+
+    private void openUri(Uri uri, boolean play, long startMs) {
+        hasMedia = true;
+        emptyState.setVisibility(View.GONE);
+        titleText.setText(displayName(uri));
+        sliderMax = -1;
+        subtitleText.setVisibility(View.GONE);
+        player.setMediaItem(MediaItem.fromUri(uri), startMs);
+        player.prepare();
+        player.setPlayWhenReady(play);
+        showControls();
+    }
+
+    private void togglePlay() {
+        if (!hasMedia) return;
+        if (player.getPlaybackState() == Player.STATE_ENDED) { player.seekTo(0); player.play(); }
+        else if (player.getPlayWhenReady()) player.pause();
+        else player.play();
+    }
+
+    private void updatePlayButton() {
+        boolean playing = player.getPlayWhenReady() && player.getPlaybackState() != Player.STATE_ENDED;
+        playPauseBtn.setIconResource(playing ? R.drawable.ic_pause : R.drawable.ic_play);
+    }
+
+    private void seekBy(long deltaMs) {
+        long dur = player.getDuration();
+        long target = player.getCurrentPosition() + deltaMs;
+        if (target < 0) target = 0;
+        if (dur != C.TIME_UNSET && target > dur) target = dur;
+        player.seekTo(target);
+        seekHint.setText(deltaMs < 0 ? "-10 s" : "+10 s");
+        seekHint.animate().cancel();
+        seekHint.setAlpha(1f);
+        seekHint.animate().alpha(0f).setStartDelay(500).setDuration(300).start();
+        scheduleHide();
+    }
+
+    private void setSpeed(int idx) {
+        speedIndex = idx;
+        player.setPlaybackSpeed(SPEEDS[idx]);
+        speedBtn.setText(speedLabel(SPEEDS[idx]));
+        if (!syncing) { syncing = true; speedGroup.check(speedIds.get(idx)); syncing = false; }
+        saveSettings();
+    }
+
+    private static String speedLabel(float s) {
+        return (s == (int) s ? String.valueOf((int) s) : String.valueOf(s)) + "x";
+    }
+
+    private void showControls() {
+        if (!hasMedia) return;
+        controls.setVisibility(View.VISIBLE);
+        scheduleHide();
+    }
+
+    private void scheduleHide() {
+        handler.removeCallbacks(hideControls);
+        if (player != null && player.isPlaying()) handler.postDelayed(hideControls, 3500);
+    }
+
+    private void updateProgress() {
+        if (player == null) return;
+        long dur = player.getDuration();
+        long pos = player.getCurrentPosition();
+        boolean known = dur != C.TIME_UNSET && dur > 0;
+        if (known) {
+            if (sliderMax != dur) {
+                sliderMax = dur;
+                seekSlider.setValue(0f);
+                seekSlider.setValueTo((float) dur);
+                seekSlider.setEnabled(true);
+            }
+            if (!scrubbing) seekSlider.setValue((float) Math.max(0, Math.min(pos, dur)));
+        } else {
+            seekSlider.setEnabled(false);
+        }
+        if (!scrubbing) posText.setText(fmt(pos));
+        durText.setText(known ? fmt(dur) : "--:--");
+
+        if (srcW > 0) {
+            int ow = renderer.getOutW(), oh = renderer.getOutH();
+            float scale = srcH > 0 ? (float) oh / srcH : 1f;
+            pipelineInfo.setText(String.format(Locale.US,
+                    "Source   %dx%d\nOutput   %dx%d  (%.2fx)\nMode     %s\nVideo    %.0f fps\nGPU      %s",
+                    srcW, srcH, ow, oh, scale, MODE_NAMES[effectiveMode()], renderer.getFps(), glRenderer));
+        } else {
+            pipelineInfo.setText("No video loaded\nGPU      " + glRenderer);
+        }
+    }
+
+    private int effectiveMode() {
+        return (modeIndex == UpscaleRenderer.MODE_GSR && !gsrSupported) ? UpscaleRenderer.MODE_BICUBIC : modeIndex;
+    }
+
+    private static String fmt(long ms) {
+        if (ms < 0) ms = 0;
+        long t = ms / 1000, h = t / 3600, m = (t % 3600) / 60, s = t % 60;
+        return h > 0 ? String.format(Locale.US, "%d:%02d:%02d", h, m, s) : String.format(Locale.US, "%d:%02d", m, s);
+    }
+
+    // ================================================================= layout
+
+    @SuppressWarnings("deprecation")
+    private void applyLayoutMode() {
+        boolean land = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+        fullscreen = land;
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) playerFrame.getLayoutParams();
+        if (land) {
+            lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+            if (settingsScroll.getParent() == rootLayout) rootLayout.removeView(settingsScroll);
+            settingsBtn.setVisibility(View.VISIBLE);
+        } else {
+            if (settingsScroll.getParent() == null && !sheetShowing) {
+                rootLayout.addView(settingsScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            }
+            float va = (srcW > 0 && srcH > 0) ? srcW * srcPar / srcH : 16f / 9f;
+            lp.height = Math.min(Math.round(dm.widthPixels / va), (int) (dm.heightPixels * 0.5f));
+            settingsBtn.setVisibility(View.GONE);
+        }
+        playerFrame.setLayoutParams(lp);
+        getWindow().getDecorView().setSystemUiVisibility(land
+                ? View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                  | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                : View.SYSTEM_UI_FLAG_VISIBLE);
+        fsBtn.setIconResource(land ? R.drawable.ic_fullscreen_exit : R.drawable.ic_fullscreen);
+        layoutVideo();
+    }
+
+    private void layoutVideo() {
+        int cw = containerW, ch = containerH;
+        if (cw <= 0 || ch <= 0) return;
+        float va = (srcW > 0 && srcH > 0) ? srcW * srcPar / srcH : 16f / 9f;
+        float ca = (float) cw / ch;
+        int w, h;
+        if (aspectMode == 0) {            // fit
+            if (ca > va) { h = ch; w = Math.round(ch * va); } else { w = cw; h = Math.round(cw / va); }
+        } else if (aspectMode == 1) {     // fill (crop)
+            if (ca > va) { w = cw; h = Math.round(cw / va); } else { h = ch; w = Math.round(ch * va); }
+        } else { w = cw; h = ch; }        // stretch
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) glView.getLayoutParams();
+        if (lp.width != w || lp.height != h) {
+            lp.width = w; lp.height = h; lp.gravity = Gravity.CENTER;
+            glView.setLayoutParams(lp);
+        }
+        viewW = w; viewH = h;
+        applyOutputSize();
+    }
+
+    private void applyOutputSize() {
+        SurfaceHolder holder = glView.getHolder();
+        int target = RES_H[resIndex];
+        if (target == 0 || viewW <= 0 || viewH <= 0) { holder.setSizeFromLayout(); return; }
+        float asp = (float) viewW / viewH;
+        int bh = target & ~1;
+        int bw = Math.round(bh * asp) & ~1;
+        holder.setFixedSize(Math.max(bw, 2), Math.max(bh, 2));
+    }
+
+    private void toggleFullscreen() {
+        if (fullscreen) { lockTarget = 2; setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT); }
+        else { lockTarget = 1; setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE); }
+    }
+
+    private void showSettingsSheet() {
+        ViewGroup p = (ViewGroup) settingsScroll.getParent();
+        if (p != null) p.removeView(settingsScroll);
+        sheetShowing = true;
+        sheet = new BottomSheetDialog(this);
+        sheet.setContentView(settingsScroll);
+        sheet.getBehavior().setState(BottomSheetBehavior.STATE_EXPANDED);
+        sheet.getBehavior().setSkipCollapsed(true);
+        sheet.setOnDismissListener(d -> {
+            sheetShowing = false;
+            ViewGroup parent = (ViewGroup) settingsScroll.getParent();
+            if (parent != null) parent.removeView(settingsScroll);
+            applyLayoutMode();
+        });
+        sheet.show();
+    }
+
+    // ================================================================= GL callbacks
+
+    @Override
+    public void onSurfaceReady(final Surface surface) {
+        runOnUiThread(() -> { if (player != null) player.setVideoSurface(surface); });
+    }
+
+    @Override
+    public void onGlInfo(final boolean supported, final String rendererName, final String error) {
+        runOnUiThread(() -> {
+            gsrSupported = supported;
+            gsrError = error;
+            glRenderer = rendererName != null ? rendererName : "";
+            glInfoShown = true;
+            if (modeIndex == UpscaleRenderer.MODE_GSR && !supported) {
+                modeIndex = UpscaleRenderer.MODE_BICUBIC;
+                renderer.setMode(modeIndex);
+                Toast.makeText(this, "GSR unavailable (" + error + "); using Bicubic", Toast.LENGTH_LONG).show();
+            }
+            syncSettingsUi();
+        });
+    }
+
+    // ================================================================= files, tracks, dialogs
+
+    private void pick(String type, int req) {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        i.setType(type);
+        try { startActivityForResult(i, req); }
+        catch (RuntimeException e) { Toast.makeText(this, "No file picker available", Toast.LENGTH_SHORT).show(); }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
+        catch (RuntimeException ignored) { }
+        if (req == REQ_VIDEO) openUri(uri, true, 0);
+        else if (req == REQ_SUBS) addSubtitle(uri);
+    }
+
+    private String displayName(Uri uri) {
+        if ("content".equals(uri.getScheme())) {
+            try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst()) { String n = c.getString(0); if (n != null) return n; }
+            } catch (RuntimeException ignored) { }
+        }
+        String last = uri.getLastPathSegment();
+        return last != null ? last : uri.toString();
+    }
+
+    private void showUrlDialog() {
+        final EditText input = new EditText(this);
+        input.setHint("https://example.com/video.mp4 or .m3u8");
+        input.setSingleLine(true);
+        FrameLayout box = new FrameLayout(this);
+        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+        box.setPadding(pad, pad / 2, pad, 0);
+        box.addView(input);
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Open URL")
+                .setView(box)
+                .setPositiveButton("Play", (d, w) -> {
+                    String u = input.getText().toString().trim();
+                    if (!u.isEmpty()) openUri(Uri.parse(u), true, 0);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showTrackDialog(final int type) {
+        if (!hasMedia) { Toast.makeText(this, "Open a video first", Toast.LENGTH_SHORT).show(); return; }
+        Tracks tracks = player.getCurrentTracks();
+        final List<Tracks.Group> groups = new ArrayList<>();
+        for (Tracks.Group g : tracks.getGroups()) if (g.getType() == type && g.isSupported()) groups.add(g);
+        final boolean text = type == C.TRACK_TYPE_TEXT;
+        if (!text && groups.isEmpty()) { Toast.makeText(this, "No audio tracks to choose from", Toast.LENGTH_SHORT).show(); return; }
+
+        List<String> labels = new ArrayList<>();
+        int checked = -1;
+        if (text) { labels.add("Off"); if (!tracks.isTypeSelected(type)) checked = 0; }
+        for (int i = 0; i < groups.size(); i++) {
+            labels.add(trackLabel(groups.get(i), i));
+            if (groups.get(i).isSelected()) checked = labels.size() - 1;
+        }
+        final int loadIndex = labels.size();
+        if (text) labels.add("Load subtitle file...");
+        final int offset = text ? 1 : 0;
+
+        new MaterialAlertDialogBuilder(this)
+                .setTitle(text ? "Subtitles" : "Audio track")
+                .setSingleChoiceItems(labels.toArray(new String[0]), checked, (d, which) -> {
+                    d.dismiss();
+                    if (text && which == loadIndex) { pick("*/*", REQ_SUBS); return; }
+                    TrackSelectionParameters.Builder pb = player.getTrackSelectionParameters().buildUpon();
+                    if (text && which == 0) {
+                        pb.setTrackTypeDisabled(type, true);
+                    } else {
+                        Tracks.Group g = groups.get(which - offset);
+                        pb.setTrackTypeDisabled(type, false);
+                        pb.setOverrideForType(new TrackSelectionOverride(g.getMediaTrackGroup(), 0));
+                    }
+                    player.setTrackSelectionParameters(pb.build());
+                })
+                .show();
+    }
+
+    private static String trackLabel(Tracks.Group g, int index) {
+        Format f = g.getTrackFormat(0);
+        String name = f.label;
+        if (name == null && f.language != null && !"und".equals(f.language)) {
+            name = new Locale(f.language).getDisplayLanguage();
+        }
+        if (name == null || name.isEmpty()) name = "Track " + (index + 1);
+        if (f.channelCount > 0 && g.getType() == C.TRACK_TYPE_AUDIO) name += "  (" + f.channelCount + " ch)";
+        return name;
+    }
+
+    private void addSubtitle(Uri uri) {
+        MediaItem cur = player.getCurrentMediaItem();
+        if (cur == null || cur.localConfiguration == null) {
+            Toast.makeText(this, "Open a video first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String name = displayName(uri);
+        String lower = name.toLowerCase(Locale.ROOT);
+        String mime = lower.endsWith(".vtt") ? MimeTypes.TEXT_VTT
+                : (lower.endsWith(".ass") || lower.endsWith(".ssa")) ? MimeTypes.TEXT_SSA
+                : MimeTypes.APPLICATION_SUBRIP;
+        List<MediaItem.SubtitleConfiguration> subs = new ArrayList<>(cur.localConfiguration.subtitleConfigurations);
+        subs.add(new MediaItem.SubtitleConfiguration.Builder(uri)
+                .setMimeType(mime).setLanguage("und").setLabel(name)
+                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build());
+        MediaItem item = cur.buildUpon().setSubtitleConfigurations(subs).build();
+        long pos = player.getCurrentPosition();
+        boolean pw = player.getPlayWhenReady();
+        player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT).build());
+        player.setMediaItem(item, pos);
+        player.prepare();
+        player.setPlayWhenReady(pw);
+        Toast.makeText(this, "Loaded " + name, Toast.LENGTH_SHORT).show();
+    }
+}

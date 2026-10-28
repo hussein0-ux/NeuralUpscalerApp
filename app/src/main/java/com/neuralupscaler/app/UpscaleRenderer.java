@@ -1,0 +1,400 @@
+package com.neuralupscaler.app;
+
+import android.content.Context;
+import android.graphics.SurfaceTexture;
+import android.opengl.GLES11Ext;
+import android.opengl.GLES20;
+import android.opengl.GLSurfaceView;
+import android.opengl.Matrix;
+import android.util.Log;
+import android.view.Surface;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.opengles.GL10;
+
+/**
+ * Two-pass GPU video pipeline.
+ *  Pass 1: decoder surface (external OES texture) -> RGBA texture at source resolution.
+ *  Pass 2: upscaler (bilinear / bicubic / Snapdragon GSR) -> output surface at the chosen output resolution.
+ *
+ * The intermediate texture is stored with memory row 0 = top of the image, which is the
+ * convention the Snapdragon GSR shader expects.
+ */
+public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFrameAvailableListener {
+
+    public interface Callback {
+        void onSurfaceReady(Surface surface);
+        void onGlInfo(boolean gsrSupported, String renderer, String gsrError);
+    }
+
+    public static final int MODE_BILINEAR = 0, MODE_BICUBIC = 1, MODE_GSR = 2;
+    private static final String TAG = "UpscaleRenderer";
+
+    // ---------- Pass 1 shaders (GLSL ES 1.00) ----------
+    private static final String OES_VERT = """
+            attribute vec2 aPos;
+            attribute vec2 aUv;
+            uniform mat4 uTexMat;
+            varying vec2 vUv;
+            void main() {
+              gl_Position = vec4(aPos, 0.0, 1.0);
+              vUv = (uTexMat * vec4(aUv, 0.0, 1.0)).xy;
+            }
+            """;
+    private static final String OES_FRAG = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vUv;
+            uniform samplerExternalOES uTex;
+            void main() { gl_FragColor = texture2D(uTex, vUv); }
+            """;
+
+    // ---------- Pass 2 vertex shader (version prefix added at build time) ----------
+    private static final String UP_VERT_BODY = """
+            layout(location = 0) in vec2 aPos;
+            layout(location = 1) in vec2 aUv;
+            out highp vec4 in_TEXCOORD0;
+            void main() {
+              gl_Position = vec4(aPos, 0.0, 1.0);
+              in_TEXCOORD0 = vec4(aUv, 0.0, 0.0);
+            }
+            """;
+
+    // ---------- Pass 2: bilinear / bicubic (Catmull-Rom) with adaptive sharpening ----------
+    private static final String CUBIC_FRAG = """
+            #version 300 es
+            precision highp float;
+            in highp vec4 in_TEXCOORD0;
+            uniform highp sampler2D ps0;
+            uniform vec4 ViewportInfo;   // xy = 1/srcSize, zw = srcSize
+            uniform vec2 uOutStep;       // 1/outputSize
+            uniform int uMode;
+            uniform float uSharp;
+            out vec4 outColor;
+            vec3 fetch(vec2 p) { return textureLod(ps0, p, 0.0).rgb; }
+            vec3 bicubic(vec2 uv) {
+              vec2 texSize = ViewportInfo.zw;
+              vec2 pos = uv * texSize;
+              vec2 center = floor(pos - 0.5) + 0.5;
+              vec2 f = pos - center;
+              vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+              vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+              vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+              vec2 w3 = f * f * (-0.5 + 0.5 * f);
+              vec2 w12 = w1 + w2;
+              vec2 off = w2 / w12;
+              vec2 t0 = (center - 1.0) / texSize;
+              vec2 t3 = (center + 2.0) / texSize;
+              vec2 t12 = (center + off) / texSize;
+              vec3 r = vec3(0.0);
+              r += fetch(vec2(t0.x, t0.y)) * (w0.x * w0.y);
+              r += fetch(vec2(t12.x, t0.y)) * (w12.x * w0.y);
+              r += fetch(vec2(t3.x, t0.y)) * (w3.x * w0.y);
+              r += fetch(vec2(t0.x, t12.y)) * (w0.x * w12.y);
+              r += fetch(vec2(t12.x, t12.y)) * (w12.x * w12.y);
+              r += fetch(vec2(t3.x, t12.y)) * (w3.x * w12.y);
+              r += fetch(vec2(t0.x, t3.y)) * (w0.x * w3.y);
+              r += fetch(vec2(t12.x, t3.y)) * (w12.x * w3.y);
+              r += fetch(vec2(t3.x, t3.y)) * (w3.x * w3.y);
+              return clamp(r, 0.0, 1.0);
+            }
+            void main() {
+              vec2 uv = in_TEXCOORD0.xy;
+              if (uMode == 0) { outColor = vec4(fetch(uv), 1.0); return; }
+              vec3 c = bicubic(uv);
+              if (uSharp > 0.001) {
+                vec3 a = fetch(uv - vec2(uOutStep.x, 0.0));
+                vec3 b = fetch(uv + vec2(uOutStep.x, 0.0));
+                vec3 d = fetch(uv - vec2(0.0, uOutStep.y));
+                vec3 e = fetch(uv + vec2(0.0, uOutStep.y));
+                vec3 avg = (a + b + d + e) * 0.25;
+                vec3 mn = min(min(a, b), min(d, e));
+                vec3 mx = max(max(a, b), max(d, e));
+                vec3 s = c + uSharp * (c - avg);
+                s = clamp(s, min(mn, c) - 0.06, max(mx, c) + 0.06);
+                c = clamp(s, 0.0, 1.0);
+              }
+              outColor = vec4(c, 1.0);
+            }
+            """;
+
+    // Full-screen quad. Row 0 of the framebuffer (clip y = -1) maps to the TOP of the image (uv v = 1 in GL
+    // convention); the same mapping reads that texture back with v = 1 at the bottom of the screen.
+    private static final float[] QUAD = {
+            -1f, -1f, 0f, 1f,
+             1f, -1f, 1f, 1f,
+            -1f,  1f, 0f, 0f,
+             1f,  1f, 1f, 0f
+    };
+
+    private final Context ctx;
+    private final GLSurfaceView view;
+    private final Callback callback;
+    private final FloatBuffer quad;
+    private final float[] texMat = new float[16];
+    private final AtomicBoolean frameAvailable = new AtomicBoolean(false);
+
+    private int oesTex;
+    private int progOes, progCubic, progGsr;
+    private int fbo, fboTex, fboW, fboH;
+    private boolean fboDirty = true;
+    private SurfaceTexture surfaceTexture;
+    private Surface surface;
+    private boolean hasFrame;
+    private int surfW, surfH;
+
+    private volatile int mode = MODE_GSR;
+    private volatile float sharp = 0.8f;
+    private volatile int srcW, srcH;
+    private volatile int outW, outH;
+    private volatile float fps;
+    private long fpsStart;
+    private int fpsCount;
+
+    public UpscaleRenderer(Context ctx, GLSurfaceView view, Callback callback) {
+        this.ctx = ctx.getApplicationContext();
+        this.view = view;
+        this.callback = callback;
+        quad = ByteBuffer.allocateDirect(QUAD.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+        quad.put(QUAD).position(0);
+        Matrix.setIdentityM(texMat, 0);
+    }
+
+    public void setMode(int m) { mode = m; view.requestRender(); }
+    public void setSharpness(float s) { sharp = Math.max(0f, Math.min(1f, s)); view.requestRender(); }
+    public void setSourceSize(int w, int h) { srcW = w; srcH = h; view.requestRender(); }
+    public int getOutW() { return outW; }
+    public int getOutH() { return outH; }
+    public float getFps() { return fps; }
+
+    // ---------------------------------------------------------------- GL lifecycle
+
+    @Override
+    public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+        if (surfaceTexture != null) surfaceTexture.release();
+        if (surface != null) surface.release();
+        surfaceTexture = null; surface = null; hasFrame = false;
+        fbo = 0; fboTex = 0; fboW = 0; fboH = 0; fboDirty = true;
+        frameAvailable.set(false);
+
+        int[] t = new int[1];
+        GLES20.glGenTextures(1, t, 0);
+        oesTex = t[0];
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex);
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+
+        progOes = build(OES_VERT, OES_FRAG);
+        progCubic = build("#version 300 es\n" + UP_VERT_BODY, CUBIC_FRAG);
+
+        String gsrError = null;
+        progGsr = 0;
+        String glVersion = GLES20.glGetString(GLES20.GL_VERSION);
+        boolean es31 = false;
+        if (glVersion != null) {
+            Matcher m = Pattern.compile("OpenGL ES (\\d+)\\.(\\d+)").matcher(glVersion);
+            if (m.find()) {
+                int major = Integer.parseInt(m.group(1)), minor = Integer.parseInt(m.group(2));
+                es31 = major > 3 || (major == 3 && minor >= 1);
+            }
+        }
+        if (!es31) {
+            gsrError = "Needs OpenGL ES 3.1 (found " + glVersion + ")";
+        } else {
+            try {
+                String frag = readAsset("sgsr1_mobile.frag");
+                progGsr = build("#version 310 es\n" + UP_VERT_BODY, frag);
+                if (progGsr == 0) gsrError = "Shader failed to compile on this GPU";
+            } catch (Exception e) {
+                gsrError = "Could not load shader: " + e.getMessage();
+            }
+        }
+        callback.onGlInfo(progGsr != 0, GLES20.glGetString(GLES20.GL_RENDERER), gsrError);
+
+        surfaceTexture = new SurfaceTexture(oesTex);
+        surfaceTexture.setOnFrameAvailableListener(this);
+        surface = new Surface(surfaceTexture);
+        callback.onSurfaceReady(surface);
+    }
+
+    @Override
+    public void onSurfaceChanged(GL10 gl, int width, int height) {
+        surfW = width; surfH = height;
+        outW = width; outH = height;
+    }
+
+    @Override
+    public void onFrameAvailable(SurfaceTexture st) {
+        frameAvailable.set(true);
+        view.requestRender();
+    }
+
+    @Override
+    public void onDrawFrame(GL10 gl) {
+        boolean newFrame = false;
+        if (surfaceTexture != null && frameAvailable.getAndSet(false)) {
+            try {
+                surfaceTexture.updateTexImage();
+                surfaceTexture.getTransformMatrix(texMat);
+                hasFrame = true;
+                newFrame = true;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "updateTexImage failed", e);
+            }
+        }
+
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        GLES20.glViewport(0, 0, surfW, surfH);
+        GLES20.glClearColor(0f, 0f, 0f, 1f);
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+
+        int sw = srcW, sh = srcH;
+        if (!hasFrame || sw <= 0 || sh <= 0 || surfW <= 0 || surfH <= 0 || progOes == 0) return;
+        if (!ensureFbo(sw, sh)) return;
+
+        // ---- Pass 1: OES -> source-resolution texture
+        if (newFrame || fboDirty) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
+            GLES20.glViewport(0, 0, fboW, fboH);
+            GLES20.glUseProgram(progOes);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progOes, "uTex"), 0);
+            GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(progOes, "uTexMat"), 1, false, texMat, 0);
+            drawQuad();
+            fboDirty = false;
+
+            fpsCount++;
+            long now = System.nanoTime();
+            if (fpsStart == 0) fpsStart = now;
+            if (now - fpsStart >= 1_000_000_000L) {
+                fps = fpsCount * 1e9f / (now - fpsStart);
+                fpsCount = 0; fpsStart = now;
+            }
+        }
+
+        // ---- Pass 2: upscale to the output surface
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        GLES20.glViewport(0, 0, surfW, surfH);
+        int m = mode;
+        int prog = (m == MODE_GSR && progGsr != 0) ? progGsr : progCubic;
+        if (prog == 0) return;
+        GLES20.glUseProgram(prog);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTex);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "ps0"), 0);
+        float[] vi = {1f / fboW, 1f / fboH, fboW, fboH};
+        GLES20.glUniform4fv(GLES20.glGetUniformLocation(prog, "ViewportInfo"), 1, vi, 0);
+        if (prog == progGsr) {
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uEdgeSharpness"), 1.0f + sharp);
+        } else {
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(prog, "uOutStep"), 1f / surfW, 1f / surfH);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uMode"), m == MODE_BILINEAR ? 0 : 1);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uSharp"), m == MODE_BILINEAR ? 0f : sharp * 0.8f);
+        }
+        drawQuad();
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private boolean ensureFbo(int w, int h) {
+        if (fbo != 0 && fboW == w && fboH == h) return true;
+        if (fbo != 0) {
+            GLES20.glDeleteFramebuffers(1, new int[]{fbo}, 0);
+            GLES20.glDeleteTextures(1, new int[]{fboTex}, 0);
+            fbo = 0; fboTex = 0;
+        }
+        int[] ids = new int[1];
+        GLES20.glGenTextures(1, ids, 0);
+        fboTex = ids[0];
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTex);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glGenFramebuffers(1, ids, 0);
+        fbo = ids[0];
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, fboTex, 0);
+        int status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            Log.e(TAG, "Framebuffer incomplete for " + w + "x" + h + ": 0x" + Integer.toHexString(status));
+            GLES20.glDeleteFramebuffers(1, new int[]{fbo}, 0);
+            GLES20.glDeleteTextures(1, new int[]{fboTex}, 0);
+            fbo = 0; fboTex = 0;
+            return false;
+        }
+        fboW = w; fboH = h; fboDirty = true;
+        return true;
+    }
+
+    private void drawQuad() {
+        quad.position(0);
+        GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 16, quad);
+        GLES20.glEnableVertexAttribArray(0);
+        quad.position(2);
+        GLES20.glVertexAttribPointer(1, 2, GLES20.GL_FLOAT, false, 16, quad);
+        GLES20.glEnableVertexAttribArray(1);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        GLES20.glDisableVertexAttribArray(0);
+        GLES20.glDisableVertexAttribArray(1);
+    }
+
+    private String readAsset(String name) throws Exception {
+        try (InputStream in = ctx.getAssets().open(name)) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static int compile(int type, String src) {
+        int s = GLES20.glCreateShader(type);
+        GLES20.glShaderSource(s, src);
+        GLES20.glCompileShader(s);
+        int[] ok = new int[1];
+        GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, ok, 0);
+        if (ok[0] == 0) {
+            Log.e(TAG, "Shader compile error: " + GLES20.glGetShaderInfoLog(s));
+            GLES20.glDeleteShader(s);
+            return 0;
+        }
+        return s;
+    }
+
+    private static int build(String vs, String fs) {
+        int v = compile(GLES20.GL_VERTEX_SHADER, vs);
+        int f = compile(GLES20.GL_FRAGMENT_SHADER, fs);
+        if (v == 0 || f == 0) return 0;
+        int p = GLES20.glCreateProgram();
+        GLES20.glAttachShader(p, v);
+        GLES20.glAttachShader(p, f);
+        GLES20.glBindAttribLocation(p, 0, "aPos");
+        GLES20.glBindAttribLocation(p, 1, "aUv");
+        GLES20.glLinkProgram(p);
+        int[] ok = new int[1];
+        GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, ok, 0);
+        if (ok[0] == 0) {
+            Log.e(TAG, "Program link error: " + GLES20.glGetProgramInfoLog(p));
+            GLES20.glDeleteProgram(p);
+            return 0;
+        }
+        return p;
+    }
+}
