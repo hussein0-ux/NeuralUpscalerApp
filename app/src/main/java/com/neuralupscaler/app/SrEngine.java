@@ -26,7 +26,8 @@ final class SrEngine implements AutoCloseable {
 
     interface Progress { void onTile(int done, int total); }
 
-    private final Interpreter itp;
+    private final Interpreter itp;   // CPU path, and tensor metadata (shapes/quantization)
+    private NpuRunner npu;            // Hexagon NPU path (null = CPU)
     private final int inZp;
     private final float inScale;
     private final int[] outLut = new int[256]; // quantized output -> 0..255 pixel value
@@ -35,7 +36,7 @@ final class SrEngine implements AutoCloseable {
 
     // Reused across frames: no per-frame allocation.
     private final ByteBuffer inBuf, outBuf;
-    private final byte[] outArr;
+    private final byte[] inArr, outArr;
     private final int[] rowBuf;
     private int[] pxBuf;
     private float tileMsCache = -1f;
@@ -51,21 +52,35 @@ final class SrEngine implements AutoCloseable {
             in = ctx.getAssets().open((String) modelSource);
         }
 
+        byte[] modelBytes;
         try (InputStream is = in) {
-            byte[] b = new byte[is.available()];
+            modelBytes = new byte[is.available()];
             int off = 0, n;
-            while (off < b.length && (n = is.read(b, off, b.length - off)) > 0) off += n;
-            model = ByteBuffer.allocateDirect(b.length).order(ByteOrder.nativeOrder());
-            model.put(b);
+            while (off < modelBytes.length && (n = is.read(modelBytes, off, modelBytes.length - off)) > 0) off += n;
+            model = ByteBuffer.allocateDirect(modelBytes.length).order(ByteOrder.nativeOrder());
+            model.put(modelBytes);
             model.rewind();
         }
 
-        // NNAPI was removed from the LiteRT 2.x Interpreter; the NPU path is CompiledModel (see NpuProbe).
-        Interpreter.Options o = new Interpreter.Options();
-        o.setNumThreads(4);
-        Interpreter tmp = new Interpreter(model, o);
+        // NPU first (LiteRT CompiledModel + Qualcomm HTP). Falls back to the CPU Interpreter.
+        NpuRunner runner = null;
         String used = "CPU (XNNPACK)";
-        
+        if (nnapi) { // parameter now means "use NPU"
+            try {
+                java.io.File f = new java.io.File(ctx.getCacheDir(), "sr_model.tflite");
+                try (java.io.FileOutputStream os = new java.io.FileOutputStream(f)) { os.write(modelBytes); }
+                runner = new NpuRunner(ctx, f);
+                used = "NPU (LiteRT/QNN)";
+            } catch (Throwable t) {
+                runner = null;
+                used = "CPU (NPU failed: " + t.getClass().getSimpleName() + ")";
+            }
+        }
+        npu = runner;
+
+        Interpreter.Options o = new Interpreter.Options();
+        o.setNumThreads(npu != null ? 1 : 4); // with NPU the Interpreter is only used for metadata
+        Interpreter tmp = new Interpreter(model, o);
         itp = tmp;
         backend = used;
 
@@ -95,6 +110,7 @@ final class SrEngine implements AutoCloseable {
         inBuf = ByteBuffer.allocateDirect(tileW * tileH * 3).order(ByteOrder.nativeOrder());
         int outBytes = tileW * scale * tileH * scale * 3;
         outBuf = ByteBuffer.allocateDirect(outBytes).order(ByteOrder.nativeOrder());
+        inArr = new byte[tileW * tileH * 3];
         outArr = new byte[outBytes];
         rowBuf = new int[tileW * scale];
     }
@@ -189,18 +205,24 @@ final class SrEngine implements AutoCloseable {
                         inBuf.put(quantIn(p & 255));
                     }
                 }
-                inBuf.rewind(); outBuf.rewind();
-                itp.run(inBuf, outBuf);
-                outBuf.rewind(); outBuf.get(outArr);
+                byte[] oa;
+                if (npu != null) {
+                    inBuf.rewind(); inBuf.get(inArr);
+                    oa = npu.run(inArr);
+                } else {
+                    inBuf.rewind(); outBuf.rewind();
+                    itp.run(inBuf, outBuf);
+                    outBuf.rewind(); outBuf.get(outArr);
+                    oa = outArr;
+                }
 
                 int cw = Math.min(coreX, W - x0), ch = Math.min(coreY, H - y0);
                 int ox = (x0 - sx) * scale, oy = (y0 - sy) * scale;
                 for (int r = 0; r < ch * scale; r++) {
                     int idx = ((oy + r) * outStride + ox) * 3;
                     for (int c = 0; c < cw * scale; c++, idx += 3) {
-                        rowBuf[c] = 0xFF000000 | (outLut[outArr[idx] & 255] << 16)
-
-                                | (outLut[outArr[idx + 1] & 255] << 8) | outLut[outArr[idx + 2] & 255];
+                        rowBuf[c] = 0xFF000000 | (outLut[oa[idx] & 255] << 16)
+                                | (outLut[oa[idx + 1] & 255] << 8) | outLut[oa[idx + 2] & 255];
                     }
                     out.setPixels(rowBuf, 0, cw * scale, x0 * scale, y0 * scale + r, cw * scale, 1);
                 }
@@ -210,5 +232,8 @@ final class SrEngine implements AutoCloseable {
         return out;
     }
 
-    @Override public void close() { itp.close(); }
+    @Override public void close() {
+        if (npu != null) npu.close();
+        itp.close();
+    }
 }
