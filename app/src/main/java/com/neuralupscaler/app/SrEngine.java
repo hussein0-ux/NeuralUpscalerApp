@@ -60,24 +60,12 @@ final class SrEngine implements AutoCloseable {
             model.rewind();
         }
 
-        Interpreter tmp = null;
+        // NNAPI was removed from the LiteRT 2.x Interpreter; the NPU path is CompiledModel (see NpuProbe).
+        Interpreter.Options o = new Interpreter.Options();
+        o.setNumThreads(4);
+        Interpreter tmp = new Interpreter(model, o);
         String used = "CPU (XNNPACK)";
-        if (nnapi) {
-            try {
-                Interpreter.Options o = new Interpreter.Options();
-                o.setUseNNAPI(true);
-                tmp = new Interpreter(model, o);
-                used = "NNAPI";
-            } catch (Throwable t) {
-                tmp = null; // fall back to CPU
-                used = "CPU (NNAPI failed: " + t.getClass().getSimpleName() + ")";
-            }
-        }
-        if (tmp == null) {
-            Interpreter.Options o = new Interpreter.Options();
-            o.setNumThreads(4);
-            tmp = new Interpreter(model, o);
-        }
+        
         itp = tmp;
         backend = used;
 
@@ -211,6 +199,7 @@ final class SrEngine implements AutoCloseable {
                     int idx = ((oy + r) * outStride + ox) * 3;
                     for (int c = 0; c < cw * scale; c++, idx += 3) {
                         rowBuf[c] = 0xFF000000 | (outLut[outArr[idx] & 255] << 16)
+
                                 | (outLut[outArr[idx + 1] & 255] << 8) | outLut[outArr[idx + 2] & 255];
                     }
                     out.setPixels(rowBuf, 0, cw * scale, x0 * scale, y0 * scale + r, cw * scale, 1);
