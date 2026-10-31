@@ -16,7 +16,6 @@ import android.util.DisplayMetrics;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
-import android.view.OrientationEventListener;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.View;
@@ -29,6 +28,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.view.WindowCompat;
 import androidx.media3.common.AudioAttributes;
@@ -68,7 +69,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private static final String[] RES_NAMES = {"Screen", "1080p", "1440p", "4K", "8K"};
     private static final float[] SPEEDS = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
     private static final String[] ASPECTS = {"Fit", "Fill", "Stretch"};
-    private static final String[] MODE_NAMES = {"Off (bilinear)", "Bicubic", "Snapdragon GSR"};
+    private static final String[] MODE_NAMES = {"Off (bilinear)", "Bicubic", "Snapdragon GSR", "Custom TFLite"};
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
@@ -96,12 +97,34 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private int srcW, srcH;
     private float srcPar = 1f;
     private long sliderMax = -1;
+    private long lastSeekTime = 0;
     private int viewW, viewH, containerW, containerH;
     private String glRenderer = "";
     private String gsrError;
-    private int lockTarget = 0; // 0 none, 1 landscape, 2 portrait
-    private OrientationEventListener orientationListener;
     private BottomSheetDialog sheet;
+
+    private final ActivityResultLauncher<String> videoModelPicker =
+            registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> {
+                if (uri == null) return;
+                glView.queueEvent(() -> {
+                    try {
+                        if (renderer.getNeuralEngine() != null) {
+                            renderer.getNeuralEngine().close();
+                        }
+                        SrEngine engine = new SrEngine(this, uri, true);
+                        renderer.setNeuralEngine(engine);
+                        modeIndex = UpscaleRenderer.MODE_NEURAL;
+                        renderer.setMode(modeIndex);
+                        runOnUiThread(() -> {
+                            saveSettings();
+                            syncSettingsUi();
+                            Toast.makeText(this, "TFLite Model loaded! Video playback will be extremely slow (benchmarking mode).", Toast.LENGTH_LONG).show();
+                        });
+                    } catch (Exception e) {
+                        runOnUiThread(() -> Toast.makeText(this, "Failed to load model: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                    }
+                });
+            });
 
     private final Runnable tick = new Runnable() {
         @Override
@@ -118,8 +141,6 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 controls.setVisibility(View.GONE);
         }
     };
-
-    // ================================================================= lifecycle
 
     @Override
     protected void onCreate(Bundle b) {
@@ -152,19 +173,6 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             }
         });
 
-        orientationListener = new OrientationEventListener(this) {
-            @Override
-            public void onOrientationChanged(int deg) {
-                if (lockTarget == 0 || deg == ORIENTATION_UNKNOWN) return;
-                boolean land = (deg > 60 && deg < 120) || (deg > 240 && deg < 300);
-                boolean port = deg < 30 || deg > 330 || (deg > 150 && deg < 210);
-                if ((lockTarget == 1 && land) || (lockTarget == 2 && port)) {
-                    lockTarget = 0;
-                    setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
-                }
-            }
-        };
-
         applyLayoutMode();
         if (!handleIntent(getIntent())) resumeLast();
     }
@@ -181,13 +189,11 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         super.onResume();
         glView.onResume();
         handler.post(tick);
-        if (orientationListener.canDetectOrientation()) orientationListener.enable();
     }
 
     @Override
     protected void onPause() {
         handler.removeCallbacks(tick);
-        orientationListener.disable();
         saveLast();
         saveSettings();
         if (player != null) {
@@ -212,8 +218,6 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         super.onConfigurationChanged(newConfig);
         applyLayoutMode();
     }
-
-    // ================================================================= setup
 
     private void bindViews() {
         rootLayout = findViewById(R.id.rootLayout);
@@ -340,9 +344,14 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         speedBtn.setText(speedLabel(SPEEDS[speedIndex]));
 
         seekSlider.addOnChangeListener((s, value, fromUser) -> {
-            if (fromUser) {
-                posText.setText(fmt((long) value));
-                player.seekTo((long) value);
+            if (fromUser && sliderMax > 0) {
+                long target = (long) ((value / 1000f) * sliderMax);
+                posText.setText(fmt(target));
+                long now = System.currentTimeMillis();
+                if (now - lastSeekTime > 200) {
+                    player.seekTo(target);
+                    lastSeekTime = now;
+                }
             }
         });
 
@@ -355,7 +364,10 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
             @Override
             public void onStopTrackingTouch(Slider slider) {
-                player.seekTo((long) slider.getValue());
+                if (sliderMax > 0) {
+                    long target = (long) ((slider.getValue() / 1000f) * sliderMax);
+                    player.seekTo(target);
+                }
                 scrubbing = false;
                 scheduleHide();
             }
@@ -387,7 +399,6 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     }
 
     private void setupSettingsPanel() {
-        // algorithm
         algoGroup.addOnButtonCheckedListener((group, checkedId, isChecked) -> {
             if (!isChecked || syncing) return;
             int idx = checkedId == R.id.algoOff ? UpscaleRenderer.MODE_BILINEAR : checkedId == R.id.algoCubic ? UpscaleRenderer.MODE_BICUBIC : UpscaleRenderer.MODE_GSR;
@@ -400,8 +411,16 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             renderer.setMode(modeIndex);
             saveSettings();
         });
+        
+        ViewGroup settingsContent = (ViewGroup) algoGroup.getParent();
+        MaterialButton tfliteBtn = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        tfliteBtn.setText("Load Custom TFLite for Video (Slow)");
+        tfliteBtn.setOnClickListener(v -> videoModelPicker.launch("*/*"));
+        int index = settingsContent.indexOfChild(algoGroup);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, Math.round(8 * getResources().getDisplayMetrics().density), 0, Math.round(16 * getResources().getDisplayMetrics().density));
+        settingsContent.addView(tfliteBtn, index + 1, lp);
 
-        // output resolution chips
         for (int i = 0; i < RES_NAMES.length; i++) {
             Chip chip = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, resGroup, false);
             chip.setText(RES_NAMES[i]);
@@ -422,14 +441,12 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             saveSettings();
         });
 
-        // sharpness
         sharpSlider.addOnChangeListener((s, value, fromUser) -> {
             sharpPct = Math.round(value);
             sharpLabel.setText(sharpPct + "%");
             renderer.setSharpness(sharpPct / 100f);
         });
 
-        // speed chips
         for (int i = 0; i < SPEEDS.length; i++) {
             Chip chip = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, speedGroup, false);
             chip.setText(speedLabel(SPEEDS[i]));
@@ -454,8 +471,12 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     private void syncSettingsUi() {
         syncing = true;
-        int algoId = modeIndex == UpscaleRenderer.MODE_BILINEAR ? R.id.algoOff : modeIndex == UpscaleRenderer.MODE_BICUBIC ? R.id.algoCubic : R.id.algoGsr;
-        algoGroup.check(algoId);
+        if (modeIndex == UpscaleRenderer.MODE_NEURAL) {
+            algoGroup.clearChecked();
+        } else {
+            int algoId = modeIndex == UpscaleRenderer.MODE_BILINEAR ? R.id.algoOff : modeIndex == UpscaleRenderer.MODE_BICUBIC ? R.id.algoCubic : R.id.algoGsr;
+            algoGroup.check(algoId);
+        }
         resGroup.check(resIds.get(resIndex));
         speedGroup.check(speedIds.get(speedIndex));
         sharpSlider.setValue(sharpPct);
@@ -470,10 +491,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         renderer.setSharpness(sharpPct / 100f);
     }
 
-    // ================================================================= settings persistence
-
     private void loadSettings() {
         modeIndex = prefs.getInt("mode", UpscaleRenderer.MODE_GSR);
+        if (modeIndex == UpscaleRenderer.MODE_NEURAL) modeIndex = UpscaleRenderer.MODE_GSR; // Reset on load since we don't save the Uri
         resIndex = Math.max(0, Math.min(RES_H.length - 1, prefs.getInt("res", 0)));
         sharpPct = prefs.getInt("sharp", 80);
         aspectMode = Math.max(0, Math.min(2, prefs.getInt("aspect", 0)));
@@ -513,8 +533,6 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         }
         return false;
     }
-
-    // ================================================================= playback
 
     private void openUri(Uri uri, boolean play, long startMs) {
         hasMedia = true;
@@ -591,10 +609,10 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             if (sliderMax != dur) {
                 sliderMax = dur;
                 seekSlider.setValueFrom(0f);
-                seekSlider.setValueTo((float) dur);
+                seekSlider.setValueTo(1000f);
                 seekSlider.setEnabled(true);
             }
-            if (!scrubbing) seekSlider.setValue((float) Math.max(0, Math.min(pos, dur)));
+            if (!scrubbing) seekSlider.setValue((pos * 1000f) / dur);
         } else {
             seekSlider.setEnabled(false);
         }
@@ -611,6 +629,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     }
 
     private int effectiveMode() {
+        if (modeIndex == UpscaleRenderer.MODE_NEURAL && renderer.getNeuralEngine() == null) return UpscaleRenderer.MODE_BICUBIC;
         return (modeIndex == UpscaleRenderer.MODE_GSR && !gsrSupported) ? UpscaleRenderer.MODE_BICUBIC : modeIndex;
     }
 
@@ -619,8 +638,6 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         long t = ms / 1000, h = t / 3600, m = (t % 3600) / 60, s = t % 60;
         return h > 0 ? String.format(Locale.US, "%d:%02d:%02d", h, m, s) : String.format(Locale.US, "%d:%02d", m, s);
     }
-
-    // ================================================================= layout
 
     @SuppressWarnings("deprecation")
     private void applyLayoutMode() {
@@ -703,10 +720,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     private void toggleFullscreen() {
         if (fullscreen) {
-            lockTarget = 2;
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
         } else {
-            lockTarget = 1;
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         }
     }
@@ -727,8 +742,6 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         });
         sheet.show();
     }
-
-    // ================================================================= GL callbacks
 
     @Override
     public void onSurfaceReady(final Surface surface) {
@@ -752,8 +765,6 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             syncSettingsUi();
         });
     }
-
-    // ================================================================= files, tracks, dialogs
 
     private void pick(String type, int req) {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
