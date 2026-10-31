@@ -19,14 +19,37 @@ object NpuProbe {
     private const val TAG = "NpuProbe"
     private const val RUNS = 8
 
+
+    private fun nativeLibs(ctx: Context): String {
+        val dir = File(ctx.applicationInfo.nativeLibraryDir)
+        val names = dir.list()?.filter { n ->
+            n.contains("Qnn", true) || n.contains("LiteRt", true) || n.contains("litert", true) || n.contains("dispatch", true)
+        }?.sorted() ?: emptyList()
+        return "Native libs in ${dir.path}: " + if (names.isEmpty()) "NONE FOUND" else names.joinToString(", ")
+    }
+
+    /** Own-process log lines about LiteRT/QNN/NPU, so no adb is needed. */
+    private fun logTail(): String = try {
+        val pid = android.os.Process.myPid()
+        val p = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "1500", "--pid=$pid"))
+        val re = Regex("litert|qnn|htp|dispatch|compiler|npu|delegate|hexagon|fastrpc|adsp", RegexOption.IGNORE_CASE)
+        val lines = p.inputStream.bufferedReader().readLines().filter { re.containsMatchIn(it) }
+        if (lines.isEmpty()) "(no matching log lines)"
+        else lines.takeLast(40).joinToString("\n") { if (it.length > 170) it.substring(0, 170) else it }
+    } catch (t: Throwable) {
+        "(log read failed: ${t.javaClass.simpleName}: ${t.message})"
+    }
+
     @JvmStatic
     fun run(ctx: Context, modelFile: File, inputBytes: Int): String {
         val sb = StringBuilder("LiteRT CompiledModel probe (${modelFile.name})\n")
 
+        sb.append(nativeLibs(ctx)).append("\n")
         var env: Environment? = null
         try {
             val provider = BuiltinNpuAcceleratorProvider(ctx)
             sb.append("NPU provider: deviceSupported=${provider.isDeviceSupported()}, libraryReady=${provider.isLibraryReady()}\n")
+            try { sb.append("NPU library dir: ${provider.getLibraryDir()}\n") } catch (t: Throwable) { }
             env = Environment.create(provider)
             sb.append("Environment accelerators: ${env.getAvailableAccelerators()}\n")
         } catch (t: Throwable) {
@@ -79,7 +102,7 @@ object NpuProbe {
                 sb.append("FAILED ${t.javaClass.simpleName}: ${t.message}")
             }
         }
-        sb.append("\n\nIf NPU timing is about equal to CPU, it fell back to CPU: check provider libraryReady above.")
+        sb.append("\n\n--- LiteRT/QNN log lines ---\n").append(logTail())
         Log.i(TAG, sb.toString())
         return sb.toString()
     }
