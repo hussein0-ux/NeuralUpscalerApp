@@ -4,15 +4,24 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.net.Uri;
 
+import org.tensorflow.lite.DataType;
 import org.tensorflow.lite.Interpreter;
 import org.tensorflow.lite.Tensor;
 
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
+import java.util.Locale;
 
-/** Tiled 4x super-resolution with AI Hub w8a8 TFLite models (fixed 128x128 -> 512x512, uint8 NHWC). */
+/**
+ * Tiled super-resolution with AI Hub w8a8 TFLite models (uint8 NHWC).
+ * Tile size and scale are read from the model's tensors, so 1x/2x/4x models
+ * and full-frame exports (e.g. 1920x1080) all work. When the model input is the
+ * same size as the frame, it runs as a single tile with no overlap margin.
+ */
 final class SrEngine implements AutoCloseable {
+    // Defaults of the bundled 128px x4 models (Neural Lab still uses these).
     static final int T = 128, S = 4, MARGIN = 8, CORE = T - 2 * MARGIN;
 
     interface Progress { void onTile(int done, int total); }
@@ -22,18 +31,26 @@ final class SrEngine implements AutoCloseable {
     private final float inScale;
     private final int[] outLut = new int[256]; // quantized output -> 0..255 pixel value
     final String backend;
+    final int tileW, tileH, scale;
+
+    // Reused across frames: no per-frame allocation.
+    private final ByteBuffer inBuf, outBuf;
+    private final byte[] outArr;
+    private final int[] rowBuf;
+    private int[] pxBuf;
+    private float tileMsCache = -1f;
 
     SrEngine(Context ctx, Object modelSource, boolean nnapi) throws Exception {
         ByteBuffer model;
         InputStream in;
-        
-        // Check if we are loading a custom Uri (from the picker) or a String (from assets)
+
+        // Custom Uri (from the picker) or a String (from assets)
         if (modelSource instanceof Uri) {
             in = ctx.getContentResolver().openInputStream((Uri) modelSource);
         } else {
             in = ctx.getAssets().open((String) modelSource);
         }
-        
+
         try (InputStream is = in) {
             byte[] b = new byte[is.available()];
             int off = 0, n;
@@ -42,7 +59,7 @@ final class SrEngine implements AutoCloseable {
             model.put(b);
             model.rewind();
         }
-        
+
         Interpreter tmp = null;
         String used = "CPU (XNNPACK)";
         if (nnapi) {
@@ -63,15 +80,35 @@ final class SrEngine implements AutoCloseable {
         }
         itp = tmp;
         backend = used;
+
         Tensor ti = itp.getInputTensor(0), to = itp.getOutputTensor(0);
+        int[] is = ti.shape(), os = to.shape();
+        if (is.length != 4 || is[3] != 3 || os.length != 4 || os[3] != 3)
+            throw new IllegalArgumentException("Expected NHWC RGB tensors, got "
+                    + Arrays.toString(is) + " -> " + Arrays.toString(os));
+        if (ti.dataType() != DataType.UINT8 || to.dataType() != DataType.UINT8)
+            throw new IllegalArgumentException("Model must be uint8 (w8a8) in/out, got "
+                    + ti.dataType() + " -> " + to.dataType());
+        tileH = is[1];
+        tileW = is[2];
+        if (os[1] % tileH != 0 || os[2] % tileW != 0 || os[1] / tileH != os[2] / tileW)
+            throw new IllegalArgumentException("Unsupported output shape " + Arrays.toString(os));
+        scale = os[1] / tileH;
+
         inScale = ti.quantizationParams().getScale();
         inZp = ti.quantizationParams().getZeroPoint();
-        float os = to.quantizationParams().getScale();
+        float osc = to.quantizationParams().getScale();
         int oz = to.quantizationParams().getZeroPoint();
         for (int q = 0; q < 256; q++) {
-            int v = Math.round((q - oz) * os * 255f);
+            int v = Math.round((q - oz) * osc * 255f);
             outLut[q] = v < 0 ? 0 : Math.min(v, 255);
         }
+
+        inBuf = ByteBuffer.allocateDirect(tileW * tileH * 3).order(ByteOrder.nativeOrder());
+        int outBytes = tileW * scale * tileH * scale * 3;
+        outBuf = ByteBuffer.allocateDirect(outBytes).order(ByteOrder.nativeOrder());
+        outArr = new byte[outBytes];
+        rowBuf = new int[tileW * scale];
     }
 
     private byte quantIn(int v) {
@@ -80,46 +117,103 @@ final class SrEngine implements AutoCloseable {
         return (byte) (q < 0 ? 0 : Math.min(q, 255));
     }
 
-    /** Returns the 4x upscaled bitmap. Source must be at least 128x128. */
-    Bitmap upscale(Bitmap src, Progress cb) {
+    boolean supports(int w, int h) { return w >= tileW && h >= tileH; }
+
+    private int marginX(int w) { return w == tileW ? 0 : MARGIN; }
+    private int marginY(int h) { return h == tileH ? 0 : MARGIN; }
+
+    int tilesFor(int w, int h) {
+        int cx = tileW - 2 * marginX(w), cy = tileH - 2 * marginY(h);
+        return ((w + cx - 1) / cx) * ((h + cy - 1) / cy);
+    }
+
+    /** Median ms for one full tile (inference + CPU conversion). Blocking: call off the GL/UI thread. */
+    float benchmarkTileMs() {
+        if (tileMsCache >= 0f) return tileMsCache;
+        Bitmap b = Bitmap.createBitmap(tileW, tileH, Bitmap.Config.ARGB_8888);
+        b.eraseColor(0xFF808080);
+        Bitmap out = null;
+        long[] t = new long[4];
+        for (int i = 0; i < 4; i++) {            // run 0 = warm-up (delegate compile)
+            long s = System.nanoTime();
+            out = upscale(b, null, out);
+            t[i] = System.nanoTime() - s;
+        }
+        Arrays.sort(t, 1, 4);
+        tileMsCache = t[2] / 1e6f;
+        b.recycle();
+        if (out != null) out.recycle();
+        return tileMsCache;
+    }
+
+    /**
+     * Returns null if this model can plausibly keep up with real-time playback of a
+     * w x h video at the given fps on a dispW x dispH screen; otherwise a human-readable reason.
+     * Blocking (runs a benchmark): call off the GL/UI thread.
+     */
+    String realtimeVerdict(int w, int h, int dispW, int dispH, float fps) {
+        if (w <= 0 || h <= 0) return "Open a video first, then load the model.";
+        if (!supports(w, h))
+            return String.format(Locale.US, "Video %dx%d is smaller than the model input %dx%d.", w, h, tileW, tileH);
+        long outPx = (long) w * scale * (long) h * scale;
+        if (dispW > 0 && dispH > 0 && outPx > 2L * dispW * dispH)
+            return String.format(Locale.US, "Model output (%dx%d) is far larger than the screen needs. Use a 1x-2x model.",
+                    w * scale, h * scale);
+        float budget = 1000f / Math.max(1f, fps) * 0.7f;
+        float est = tilesFor(w, h) * benchmarkTileMs();
+        if (est > budget)
+            return String.format(Locale.US, "Too slow for real time: ~%.0f ms/frame vs %.0f ms budget (%d tiles, %s). Staying on GSR.",
+                    est, budget, tilesFor(w, h), backend);
+        return null;
+    }
+
+    Bitmap upscale(Bitmap src, Progress cb) { return upscale(src, cb, null); }
+
+    /** Returns the upscaled bitmap; pass the previous result as {@code reuse} to avoid allocating per frame. */
+    Bitmap upscale(Bitmap src, Progress cb, Bitmap reuse) {
         final int W = src.getWidth(), H = src.getHeight();
-        int[] px = new int[W * H];
+        if (!supports(W, H))
+            throw new IllegalArgumentException("Source " + W + "x" + H + " is smaller than model input " + tileW + "x" + tileH);
+        if (pxBuf == null || pxBuf.length != W * H) pxBuf = new int[W * H];
+        final int[] px = pxBuf;
         src.getPixels(px, 0, W, 0, 0, W, H);
-        Bitmap out = Bitmap.createBitmap(W * S, H * S, Bitmap.Config.ARGB_8888);
 
-        ByteBuffer in = ByteBuffer.allocateDirect(T * T * 3).order(ByteOrder.nativeOrder());
-        ByteBuffer ob = ByteBuffer.allocateDirect(T * S * T * S * 3).order(ByteOrder.nativeOrder());
-        byte[] oa = new byte[T * S * T * S * 3];
+        final int OW = W * scale, OH = H * scale;
+        Bitmap out = (reuse != null && reuse.isMutable() && reuse.getWidth() == OW && reuse.getHeight() == OH)
+                ? reuse : Bitmap.createBitmap(OW, OH, Bitmap.Config.ARGB_8888);
 
-        int tilesX = (W + CORE - 1) / CORE, tilesY = (H + CORE - 1) / CORE, done = 0;
-        for (int y0 = 0; y0 < H; y0 += CORE) {
-            for (int x0 = 0; x0 < W; x0 += CORE) {
-                int sx = Math.max(0, Math.min(x0 - MARGIN, W - T));
-                int sy = Math.max(0, Math.min(y0 - MARGIN, H - T));
-                in.rewind();
-                for (int yy = 0; yy < T; yy++) {
+        final int mx = marginX(W), my = marginY(H);
+        final int coreX = tileW - 2 * mx, coreY = tileH - 2 * my;
+        final int tilesX = (W + coreX - 1) / coreX, tilesY = (H + coreY - 1) / coreY;
+        final int outStride = tileW * scale;
+        int done = 0;
+        for (int y0 = 0; y0 < H; y0 += coreY) {
+            for (int x0 = 0; x0 < W; x0 += coreX) {
+                int sx = Math.max(0, Math.min(x0 - mx, W - tileW));
+                int sy = Math.max(0, Math.min(y0 - my, H - tileH));
+                inBuf.rewind();
+                for (int yy = 0; yy < tileH; yy++) {
                     int base = (sy + yy) * W + sx;
-                    for (int xx = 0; xx < T; xx++) {
+                    for (int xx = 0; xx < tileW; xx++) {
                         int p = px[base + xx];
-                        in.put(quantIn((p >> 16) & 255));
-                        in.put(quantIn((p >> 8) & 255));
-                        in.put(quantIn(p & 255));
+                        inBuf.put(quantIn((p >> 16) & 255));
+                        inBuf.put(quantIn((p >> 8) & 255));
+                        inBuf.put(quantIn(p & 255));
                     }
                 }
-                in.rewind(); ob.rewind();
-                itp.run(in, ob);
-                ob.rewind(); ob.get(oa);
+                inBuf.rewind(); outBuf.rewind();
+                itp.run(inBuf, outBuf);
+                outBuf.rewind(); outBuf.get(outArr);
 
-                int cw = Math.min(CORE, W - x0), ch = Math.min(CORE, H - y0);
-                int ox = (x0 - sx) * S, oy = (y0 - sy) * S;
-                int[] row = new int[cw * S];
-                for (int r = 0; r < ch * S; r++) {
-                    int idx = ((oy + r) * T * S + ox) * 3;
-                    for (int c = 0; c < cw * S; c++, idx += 3) {
-                        row[c] = 0xFF000000 | (outLut[oa[idx] & 255] << 16)
-                                | (outLut[oa[idx + 1] & 255] << 8) | outLut[oa[idx + 2] & 255];
+                int cw = Math.min(coreX, W - x0), ch = Math.min(coreY, H - y0);
+                int ox = (x0 - sx) * scale, oy = (y0 - sy) * scale;
+                for (int r = 0; r < ch * scale; r++) {
+                    int idx = ((oy + r) * outStride + ox) * 3;
+                    for (int c = 0; c < cw * scale; c++, idx += 3) {
+                        rowBuf[c] = 0xFF000000 | (outLut[outArr[idx] & 255] << 16)
+                                | (outLut[outArr[idx + 1] & 255] << 8) | outLut[outArr[idx + 2] & 255];
                     }
-                    out.setPixels(row, 0, cw * S, x0 * S, y0 * S + r, cw * S, 1);
+                    out.setPixels(rowBuf, 0, cw * scale, x0 * scale, y0 * scale + r, cw * scale, 1);
                 }
                 if (cb != null) cb.onTile(++done, tilesX * tilesY);
             }

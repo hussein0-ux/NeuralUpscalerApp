@@ -71,9 +71,15 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private int fpsCount;
     
     private SrEngine neuralEngine;
-    private int neuralTex;
+    private int neuralTex, neuralTexW, neuralTexH;
     private ByteBuffer readBuf;
-    private Bitmap readBmp;
+    private Bitmap readBmp, upBmp;
+    private volatile boolean neuralReady;
+    private volatile float neuralBudgetMs;
+    private volatile float neuralMs;
+    private volatile String neuralDemotion;
+    private float neuralEma;
+    private int neuralSlowCount;
 
     public UpscaleRenderer(Context ctx, GLSurfaceView view, Callback callback) {
         this.ctx = ctx.getApplicationContext();
@@ -91,15 +97,25 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     public int getOutH() { return outH; }
     public float getFps() { return fps; }
     
-    public void setNeuralEngine(SrEngine eng) { this.neuralEngine = eng; }
+    /** Call on the GL thread (glView.queueEvent). Pass null to disable. */
+    public void setNeuralEngine(SrEngine eng, float budgetMs) {
+        this.neuralEngine = eng;
+        this.neuralBudgetMs = budgetMs;
+        this.neuralReady = eng != null;
+        this.neuralEma = 0f; this.neuralSlowCount = 0; this.neuralDemotion = null;
+        if (upBmp != null) { upBmp.recycle(); upBmp = null; }
+    }
     public SrEngine getNeuralEngine() { return neuralEngine; }
+    public float getNeuralMs() { return neuralMs; }
+    /** Returns (once) why neural was switched off automatically, or null. */
+    public String takeNeuralDemotion() { String d = neuralDemotion; neuralDemotion = null; return d; }
 
     @Override
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         if (surfaceTexture != null) surfaceTexture.release();
         if (surface != null) surface.release();
         surfaceTexture = null; surface = null; hasFrame = false;
-        fbo = 0; fboTex = 0; fboW = 0; fboH = 0; fboDirty = true; neuralTex = 0;
+        fbo = 0; fboTex = 0; fboW = 0; fboH = 0; fboDirty = true; neuralTex = 0; neuralTexW = 0; neuralTexH = 0;
         frameAvailable.set(false);
 
         int[] t = new int[1];
@@ -203,52 +219,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glViewport(0, 0, surfW, surfH);
         int m = mode;
         
-        if (m == MODE_NEURAL && neuralEngine != null) {
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
-            if (readBuf == null || readBuf.capacity() != fboW * fboH * 4) {
-                readBuf = ByteBuffer.allocateDirect(fboW * fboH * 4);
-                if (readBmp != null) readBmp.recycle();
-                readBmp = Bitmap.createBitmap(fboW, fboH, Bitmap.Config.ARGB_8888);
-            }
-            readBuf.rewind();
-            GLES20.glReadPixels(0, 0, fboW, fboH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuf);
-            readBuf.rewind();
-            readBmp.copyPixelsFromBuffer(readBuf);
-            
-            Bitmap upBmp = neuralEngine.upscale(readBmp, null);
-            
-            if (neuralTex == 0) {
-                int[] tex = new int[1];
-                GLES20.glGenTextures(1, tex, 0);
-                neuralTex = tex[0];
-            }
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, neuralTex);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, upBmp, 0);
-            
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-            GLES20.glViewport(0, 0, surfW, surfH);
-            GLES20.glClearColor(0f, 0f, 0f, 1f);
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
-
-            GLES20.glUseProgram(progCubic);
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, neuralTex);
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "ps0"), 0);
-            float[] vi = {1f / upBmp.getWidth(), 1f / upBmp.getHeight(), (float)upBmp.getWidth(), (float)upBmp.getHeight()};
-            GLES20.glUniform4fv(GLES20.glGetUniformLocation(progCubic, "ViewportInfo"), 1, vi, 0);
-            GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uOutStep"), 1f / surfW, 1f / surfH);
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uMode"), 0); 
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(progCubic, "uSharp"), 0f);
-            drawQuad();
-
-            upBmp.recycle();
-            return;
-        } else if (m == MODE_NEURAL) {
-            m = MODE_BICUBIC; 
+        if (m == MODE_NEURAL) {
+            if (neuralEngine != null && neuralReady && drawNeural()) return;
+            m = progGsr != 0 ? MODE_GSR : MODE_BICUBIC; // never stall: fall back to GSR
         }
 
         int prog = (m == MODE_GSR && progGsr != 0) ? progGsr : progCubic;
@@ -267,6 +240,81 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uSharp"), m == MODE_BILINEAR ? 0f : sharp * 0.8f);
         }
         drawQuad();
+    }
+
+
+    /** Neural draw. Returns false (and demotes) if it fails or can't hold real-time. */
+    private boolean drawNeural() {
+        try {
+            long t0 = System.nanoTime();
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
+            if (readBuf == null || readBuf.capacity() != fboW * fboH * 4) {
+                readBuf = ByteBuffer.allocateDirect(fboW * fboH * 4);
+                if (readBmp != null) readBmp.recycle();
+                readBmp = Bitmap.createBitmap(fboW, fboH, Bitmap.Config.ARGB_8888);
+            }
+            readBuf.rewind();
+            GLES20.glReadPixels(0, 0, fboW, fboH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuf);
+            readBuf.rewind();
+            readBmp.copyPixelsFromBuffer(readBuf);
+
+            upBmp = neuralEngine.upscale(readBmp, null, upBmp);
+
+            if (neuralTex == 0) {
+                int[] tex = new int[1];
+                GLES20.glGenTextures(1, tex, 0);
+                neuralTex = tex[0];
+                neuralTexW = 0; neuralTexH = 0;
+            }
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, neuralTex);
+            if (neuralTexW != upBmp.getWidth() || neuralTexH != upBmp.getHeight()) {
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, upBmp, 0);
+                neuralTexW = upBmp.getWidth(); neuralTexH = upBmp.getHeight();
+            } else {
+                GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, upBmp);
+            }
+
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            GLES20.glViewport(0, 0, surfW, surfH);
+            GLES20.glClearColor(0f, 0f, 0f, 1f);
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+
+            GLES20.glUseProgram(progCubic);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, neuralTex);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "ps0"), 0);
+            float[] vi = {1f / upBmp.getWidth(), 1f / upBmp.getHeight(), (float) upBmp.getWidth(), (float) upBmp.getHeight()};
+            GLES20.glUniform4fv(GLES20.glGetUniformLocation(progCubic, "ViewportInfo"), 1, vi, 0);
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uOutStep"), 1f / surfW, 1f / surfH);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uMode"), 0);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(progCubic, "uSharp"), 0f);
+            drawQuad();
+
+            // Governor-lite: if neural can't hold the frame budget, drop to GSR automatically.
+            float ms = (System.nanoTime() - t0) / 1e6f;
+            neuralEma = neuralEma == 0f ? ms : neuralEma * 0.9f + ms * 0.1f;
+            neuralMs = neuralEma;
+            float budget = neuralBudgetMs;
+            neuralSlowCount = (budget > 0 && neuralEma > budget * 1.5f) ? neuralSlowCount + 1 : 0;
+            if (neuralSlowCount >= 30) {
+                demote(String.format(java.util.Locale.US, "Neural took ~%.0f ms/frame (budget %.0f). Switched to GSR.", neuralEma, budget));
+            }
+            return true;
+        } catch (Throwable t) {
+            Log.e(TAG, "Neural draw failed", t);
+            demote("Neural failed: " + t.getClass().getSimpleName() + ". Switched to GSR.");
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            return false;
+        }
+    }
+
+    private void demote(String why) {
+        neuralReady = false;
+        neuralDemotion = why;
     }
 
     private boolean ensureFbo(int w, int h) {

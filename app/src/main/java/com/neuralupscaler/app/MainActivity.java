@@ -106,30 +106,60 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private final ActivityResultLauncher<String> videoModelPicker =
             registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> {
                 if (uri == null) return;
-                glView.queueEvent(() -> {
+                final int w = srcW, h = srcH;
+                final int dw = renderer.getOutW(), dh = renderer.getOutH();
+                final float fps = videoFps();
+                Toast.makeText(this, "Loading and benchmarking model\u2026", Toast.LENGTH_SHORT).show();
+                // Load + benchmark off the GL thread so playback never stalls.
+                new Thread(() -> {
+                    SrEngine engine = null;
                     try {
-                        if (renderer.getNeuralEngine() != null) {
-                            renderer.getNeuralEngine().close();
+                        engine = new SrEngine(this, uri, true);
+                        final String verdict = engine.realtimeVerdict(w, h, dw, dh, fps);
+                        if (verdict != null) {
+                            engine.close();
+                            runOnUiThread(() -> Toast.makeText(this, verdict, Toast.LENGTH_LONG).show());
+                            return;
                         }
-                        SrEngine engine = new SrEngine(this, uri, true);
-                        renderer.setNeuralEngine(engine);
-                        modeIndex = UpscaleRenderer.MODE_NEURAL;
-                        renderer.setMode(modeIndex);
-                        runOnUiThread(() -> {
-                            saveSettings();
-                            syncSettingsUi();
-                            Toast.makeText(this, "TFLite Model loaded! Video playback will be extremely slow (benchmarking mode).", Toast.LENGTH_LONG).show();
+                        final SrEngine ok = engine;
+                        final float budget = 1000f / Math.max(1f, fps) * 0.7f;
+                        glView.queueEvent(() -> {
+                            SrEngine old = renderer.getNeuralEngine();
+                            renderer.setNeuralEngine(ok, budget);
+                            if (old != null) old.close();
+                            modeIndex = UpscaleRenderer.MODE_NEURAL;
+                            renderer.setMode(modeIndex);
+                            runOnUiThread(() -> {
+                                saveSettings();
+                                syncSettingsUi();
+                                Toast.makeText(this, String.format(Locale.US, "Neural ready: %dx, %s", ok.scale, ok.backend), Toast.LENGTH_LONG).show();
+                            });
                         });
-                    } catch (Exception e) {
-                        runOnUiThread(() -> Toast.makeText(this, "Failed to load model: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                    } catch (Throwable e) {
+                        if (engine != null) engine.close();
+                        final String msg = e.getMessage();
+                        runOnUiThread(() -> Toast.makeText(this, "Failed to load model: " + msg, Toast.LENGTH_LONG).show());
                     }
-                });
+                }, "sr-load").start();
             });
+
+    private float videoFps() {
+        Format f = player != null ? player.getVideoFormat() : null;
+        return (f != null && f.frameRate > 0) ? f.frameRate : 30f;
+    }
 
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
             updateProgress();
+            String why = renderer.takeNeuralDemotion();
+            if (why != null) {
+                modeIndex = UpscaleRenderer.MODE_GSR;
+                renderer.setMode(modeIndex);
+                saveSettings();
+                syncSettingsUi();
+                Toast.makeText(MainActivity.this, why, Toast.LENGTH_LONG).show();
+            }
             handler.postDelayed(this, 250);
         }
     };
