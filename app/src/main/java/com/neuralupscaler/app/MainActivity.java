@@ -115,6 +115,21 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                     SrEngine engine = null;
                     try {
                         engine = new SrEngine(this, uri, true);
+                        // Diagnostic: how does this model run on LiteRT NPU / GPU / CPU on this phone?
+                        try {
+                            java.io.File f = new java.io.File(getCacheDir(), "probe.tflite");
+                            try (java.io.InputStream is = getContentResolver().openInputStream(uri);
+                                 java.io.FileOutputStream os = new java.io.FileOutputStream(f)) {
+                                byte[] buf = new byte[1 << 16];
+                                int n;
+                                while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+                            }
+                            final String report = NpuProbe.run(this, f, engine.tileW * engine.tileH * 3);
+                            runOnUiThread(() -> new MaterialAlertDialogBuilder(this)
+                                    .setTitle("NPU probe").setMessage(report).setPositiveButton("OK", null).show());
+                        } catch (Throwable pt) {
+                            android.util.Log.w("NpuProbe", "probe failed", pt);
+                        }
                         final String verdict = engine.realtimeVerdict(w, h, dw, dh, fps);
                         if (verdict != null) {
                             engine.close();
