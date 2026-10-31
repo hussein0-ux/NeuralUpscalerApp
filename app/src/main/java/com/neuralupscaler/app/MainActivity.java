@@ -3,7 +3,6 @@ package com.neuralupscaler.app;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
-import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.net.Uri;
@@ -31,6 +30,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.view.WindowCompat;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
@@ -124,6 +124,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
         if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams a = getWindow().getAttributes();
@@ -341,6 +342,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         seekSlider.addOnChangeListener((s, value, fromUser) -> {
             if (fromUser) {
                 posText.setText(fmt((long) value));
+                player.seekTo((long) value);
             }
         });
 
@@ -588,7 +590,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         if (known) {
             if (sliderMax != dur) {
                 sliderMax = dur;
-                seekSlider.setValue(0f);
+                seekSlider.setValueFrom(0f);
                 seekSlider.setValueTo((float) dur);
                 seekSlider.setEnabled(true);
             }
@@ -640,7 +642,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         }
         playerFrame.setLayoutParams(lp);
         getWindow().getDecorView().setSystemUiVisibility(land ?
-                View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE :
+                View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE :
                 View.SYSTEM_UI_FLAG_VISIBLE);
         fsBtn.setIconResource(land ? R.drawable.ic_fullscreen_exit : R.drawable.ic_fullscreen);
         layoutVideo();
