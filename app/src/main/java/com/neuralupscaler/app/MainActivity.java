@@ -104,11 +104,18 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private BottomSheetDialog sheet;
 
     private final Runnable tick = new Runnable() {
-        @Override public void run() { updateProgress(); handler.postDelayed(this, 250); }
+        @Override
+        public void run() {
+            updateProgress();
+            handler.postDelayed(this, 250);
+        }
     };
+
     private final Runnable hideControls = new Runnable() {
-        @Override public void run() {
-            if (player != null && player.isPlaying() && !scrubbing) controls.setVisibility(View.GONE);
+        @Override
+        public void run() {
+            if (player != null && player.isPlaying() && !scrubbing)
+                controls.setVisibility(View.GONE);
         }
     };
 
@@ -126,12 +133,10 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         setContentView(R.layout.activity_main);
         bindViews();
         loadSettings();
-
         glView.setEGLContextClientVersion(3);
         renderer = new UpscaleRenderer(this, glView, this);
         glView.setRenderer(renderer);
         glView.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
-
         createPlayer();
         setupControls();
         setupSettingsPanel();
@@ -140,13 +145,15 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         playerFrame.addOnLayoutChangeListener((v, l, t, r, bt, ol, ot, or, ob) -> {
             int w = r - l, h = bt - t;
             if (w > 0 && h > 0 && (w != containerW || h != containerH)) {
-                containerW = w; containerH = h;
+                containerW = w;
+                containerH = h;
                 layoutVideo();
             }
         });
 
         orientationListener = new OrientationEventListener(this) {
-            @Override public void onOrientationChanged(int deg) {
+            @Override
+            public void onOrientationChanged(int deg) {
                 if (lockTarget == 0 || deg == ORIENTATION_UNKNOWN) return;
                 boolean land = (deg > 60 && deg < 120) || (deg > 240 && deg < 300);
                 boolean port = deg < 30 || deg > 330 || (deg > 150 && deg < 210);
@@ -168,25 +175,34 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         handleIntent(intent);
     }
 
-    @Override protected void onResume() {
+    @Override
+    protected void onResume() {
         super.onResume();
         glView.onResume();
         handler.post(tick);
         if (orientationListener.canDetectOrientation()) orientationListener.enable();
     }
 
-    @Override protected void onPause() {
+    @Override
+    protected void onPause() {
         handler.removeCallbacks(tick);
         orientationListener.disable();
         saveLast();
         saveSettings();
-        if (player != null) { player.pause(); player.clearVideoSurface(); }
+        if (player != null) {
+            player.pause();
+            player.clearVideoSurface();
+        }
         glView.onPause();
         super.onPause();
     }
 
-    @Override protected void onDestroy() {
-        if (player != null) { player.release(); player = null; }
+    @Override
+    protected void onDestroy() {
+        if (player != null) {
+            player.release();
+            player = null;
+        }
         super.onDestroy();
     }
 
@@ -236,37 +252,59 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true);
         player.setHandleAudioBecomingNoisy(true);
         player.addListener(new Player.Listener() {
-            @Override public void onIsPlayingChanged(boolean isPlaying) {
+            @Override
+            public void onIsPlayingChanged(boolean isPlaying) {
                 glView.setKeepScreenOn(isPlaying);
                 updatePlayButton();
                 scheduleHide();
             }
-            @Override public void onPlaybackStateChanged(int state) {
+
+            @Override
+            public void onPlaybackStateChanged(int state) {
                 spinner.setVisibility(state == Player.STATE_BUFFERING ? View.VISIBLE : View.GONE);
                 updatePlayButton();
                 if (state == Player.STATE_ENDED) showControls();
             }
-            @Override public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) { updatePlayButton(); }
-            @Override public void onVideoSizeChanged(VideoSize vs) {
-                srcW = vs.width; srcH = vs.height;
+
+            @Override
+            public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+                updatePlayButton();
+            }
+
+            @Override
+            public void onVideoSizeChanged(VideoSize vs) {
+                srcW = vs.width;
+                srcH = vs.height;
                 srcPar = vs.pixelWidthHeightRatio > 0 ? vs.pixelWidthHeightRatio : 1f;
                 renderer.setSourceSize(srcW, srcH);
                 applyLayoutMode();
             }
-            @Override public void onCues(CueGroup cueGroup) {
+
+            @Override
+            public void onCues(CueGroup cueGroup) {
                 StringBuilder sb = new StringBuilder();
                 for (Cue c : cueGroup.cues) {
-                    if (c.text != null) { if (sb.length() > 0) sb.append('\n'); sb.append(c.text); }
+                    if (c.text != null) {
+                        if (sb.length() > 0) sb.append('\n');
+                        sb.append(c.text);
+                    }
                 }
                 if (sb.length() == 0) subtitleText.setVisibility(View.GONE);
-                else { subtitleText.setText(sb); subtitleText.setVisibility(View.VISIBLE); }
+                else {
+                    subtitleText.setText(sb);
+                    subtitleText.setVisibility(View.VISIBLE);
+                }
             }
-            @Override public void onTracksChanged(Tracks tracks) {
+
+            @Override
+            public void onTracksChanged(Tracks tracks) {
                 boolean on = tracks.isTypeSelected(C.TRACK_TYPE_TEXT);
                 ccBtn.setTextColor(on ? 0xFF4DE1F5 : 0xFFFFFFFF);
                 if (!on) subtitleText.setVisibility(View.GONE);
             }
-            @Override public void onPlayerError(PlaybackException e) {
+
+            @Override
+            public void onPlayerError(PlaybackException e) {
                 Toast.makeText(MainActivity.this, "Playback error: " + e.getErrorCodeName(), Toast.LENGTH_LONG).show();
             }
         });
@@ -274,26 +312,47 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     }
 
     private void setupControls() {
-        playPauseBtn.setOnClickListener(v -> { togglePlay(); scheduleHide(); });
+        playPauseBtn.setOnClickListener(v -> {
+            togglePlay();
+            scheduleHide();
+        });
         findViewById(R.id.rewindBtn).setOnClickListener(v -> seekBy(-10000));
         findViewById(R.id.forwardBtn).setOnClickListener(v -> seekBy(10000));
-        speedBtn.setOnClickListener(v -> { setSpeed((speedIndex + 1) % SPEEDS.length); scheduleHide(); });
-        aspectBtn.setOnClickListener(v -> { aspectMode = (aspectMode + 1) % ASPECTS.length; aspectBtn.setText(ASPECTS[aspectMode]); layoutVideo(); scheduleHide(); });
+        speedBtn.setOnClickListener(v -> {
+            setSpeed((speedIndex + 1) % SPEEDS.length);
+            scheduleHide();
+        });
+        aspectBtn.setOnClickListener(v -> {
+            aspectMode = (aspectMode + 1) % ASPECTS.length;
+            aspectBtn.setText(ASPECTS[aspectMode]);
+            layoutVideo();
+            scheduleHide();
+        });
         ccBtn.setOnClickListener(v -> showTrackDialog(C.TRACK_TYPE_TEXT));
         fsBtn.setOnClickListener(v -> toggleFullscreen());
         settingsBtn.setOnClickListener(v -> showSettingsSheet());
         settingsScroll.findViewById(R.id.neuralLabBtn).setOnClickListener(v -> startActivity(new Intent(this, NeuralLabActivity.class)));
         findViewById(R.id.emptyOpen).setOnClickListener(v -> pick("video/*", REQ_VIDEO));
         findViewById(R.id.emptySample).setOnClickListener(v -> openUri(Uri.parse(SAMPLE_URL), true, 0));
+
         aspectBtn.setText(ASPECTS[aspectMode]);
         speedBtn.setText(speedLabel(SPEEDS[speedIndex]));
 
         seekSlider.addOnChangeListener((s, value, fromUser) -> {
-            if (fromUser) { posText.setText(fmt((long) value)); }
+            if (fromUser) {
+                posText.setText(fmt((long) value));
+            }
         });
+
         seekSlider.addOnSliderTouchListener(new Slider.OnSliderTouchListener() {
-            @Override public void onStartTrackingTouch(Slider slider) { scrubbing = true; handler.removeCallbacks(hideControls); }
-            @Override public void onStopTrackingTouch(Slider slider) {
+            @Override
+            public void onStartTrackingTouch(Slider slider) {
+                scrubbing = true;
+                handler.removeCallbacks(hideControls);
+            }
+
+            @Override
+            public void onStopTrackingTouch(Slider slider) {
                 player.seekTo((long) slider.getValue());
                 scrubbing = false;
                 scheduleHide();
@@ -301,19 +360,27 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         });
 
         final GestureDetector gd = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
-            @Override public boolean onDown(MotionEvent e) { return true; }
-            @Override public boolean onSingleTapConfirmed(MotionEvent e) {
+            @Override
+            public boolean onDown(MotionEvent e) {
+                return true;
+            }
+
+            @Override
+            public boolean onSingleTapConfirmed(MotionEvent e) {
                 if (!hasMedia) return true;
                 if (controls.getVisibility() == View.VISIBLE) controls.setVisibility(View.GONE);
                 else showControls();
                 return true;
             }
-            @Override public boolean onDoubleTap(MotionEvent e) {
+
+            @Override
+            public boolean onDoubleTap(MotionEvent e) {
                 if (!hasMedia) return true;
                 seekBy(e.getX() < playerFrame.getWidth() / 2f ? -10000 : 10000);
                 return true;
             }
         });
+
         playerFrame.setOnTouchListener((v, e) -> gd.onTouchEvent(e));
     }
 
@@ -321,8 +388,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         // algorithm
         algoGroup.addOnButtonCheckedListener((group, checkedId, isChecked) -> {
             if (!isChecked || syncing) return;
-            int idx = checkedId == R.id.algoOff ? UpscaleRenderer.MODE_BILINEAR
-                    : checkedId == R.id.algoCubic ? UpscaleRenderer.MODE_BICUBIC : UpscaleRenderer.MODE_GSR;
+            int idx = checkedId == R.id.algoOff ? UpscaleRenderer.MODE_BILINEAR : checkedId == R.id.algoCubic ? UpscaleRenderer.MODE_BICUBIC : UpscaleRenderer.MODE_GSR;
             if (idx == UpscaleRenderer.MODE_GSR && !gsrSupported) {
                 Toast.makeText(this, gsrError != null ? "GSR unavailable: " + gsrError : "GSR unavailable", Toast.LENGTH_LONG).show();
                 syncSettingsUi();
@@ -342,6 +408,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             resIds.add(id);
             resGroup.addView(chip);
         }
+
         resGroup.setOnCheckedStateChangeListener((group, ids) -> {
             if (syncing || ids.isEmpty()) return;
             resIndex = resIds.indexOf(ids.get(0));
@@ -369,6 +436,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             speedIds.add(id);
             speedGroup.addView(chip);
         }
+
         speedGroup.setOnCheckedStateChangeListener((group, ids) -> {
             if (syncing || ids.isEmpty()) return;
             int idx = speedIds.indexOf(ids.get(0));
@@ -384,8 +452,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     private void syncSettingsUi() {
         syncing = true;
-        int algoId = modeIndex == UpscaleRenderer.MODE_BILINEAR ? R.id.algoOff
-                : modeIndex == UpscaleRenderer.MODE_BICUBIC ? R.id.algoCubic : R.id.algoGsr;
+        int algoId = modeIndex == UpscaleRenderer.MODE_BILINEAR ? R.id.algoOff : modeIndex == UpscaleRenderer.MODE_BICUBIC ? R.id.algoCubic : R.id.algoGsr;
         algoGroup.check(algoId);
         resGroup.check(resIds.get(resIndex));
         speedGroup.check(speedIds.get(speedIndex));
@@ -412,14 +479,22 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     }
 
     private void saveSettings() {
-        prefs.edit().putInt("mode", modeIndex).putInt("res", resIndex).putInt("sharp", sharpPct)
-                .putInt("aspect", aspectMode).putInt("speed", speedIndex).apply();
+        prefs.edit()
+                .putInt("mode", modeIndex)
+                .putInt("res", resIndex)
+                .putInt("sharp", sharpPct)
+                .putInt("aspect", aspectMode)
+                .putInt("speed", speedIndex)
+                .apply();
     }
 
     private void saveLast() {
-        if (player == null || player.getCurrentMediaItem() == null || player.getCurrentMediaItem().localConfiguration == null) return;
-        prefs.edit().putString("lastUri", player.getCurrentMediaItem().localConfiguration.uri.toString())
-                .putLong("lastPos", player.getCurrentPosition()).apply();
+        if (player == null || player.getCurrentMediaItem() == null || player.getCurrentMediaItem().localConfiguration == null)
+            return;
+        prefs.edit()
+                .putString("lastUri", player.getCurrentMediaItem().localConfiguration.uri.toString())
+                .putLong("lastPos", player.getCurrentPosition())
+                .apply();
     }
 
     private void resumeLast() {
@@ -453,8 +528,10 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     private void togglePlay() {
         if (!hasMedia) return;
-        if (player.getPlaybackState() == Player.STATE_ENDED) { player.seekTo(0); player.play(); }
-        else if (player.getPlayWhenReady()) player.pause();
+        if (player.getPlaybackState() == Player.STATE_ENDED) {
+            player.seekTo(0);
+            player.play();
+        } else if (player.getPlayWhenReady()) player.pause();
         else player.play();
     }
 
@@ -480,7 +557,11 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         speedIndex = idx;
         player.setPlaybackSpeed(SPEEDS[idx]);
         speedBtn.setText(speedLabel(SPEEDS[idx]));
-        if (!syncing) { syncing = true; speedGroup.check(speedIds.get(idx)); syncing = false; }
+        if (!syncing) {
+            syncing = true;
+            speedGroup.check(speedIds.get(idx));
+            syncing = false;
+        }
         saveSettings();
     }
 
@@ -517,15 +598,13 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         }
         if (!scrubbing) posText.setText(fmt(pos));
         durText.setText(known ? fmt(dur) : "--:--");
-
         if (srcW > 0) {
             int ow = renderer.getOutW(), oh = renderer.getOutH();
             float scale = srcH > 0 ? (float) oh / srcH : 1f;
-            pipelineInfo.setText(String.format(Locale.US,
-                    "Source   %dx%d\nOutput   %dx%d  (%.2fx)\nMode     %s\nVideo    %.0f fps\nGPU      %s",
+            pipelineInfo.setText(String.format(Locale.US, "Source %dx%d\nOutput %dx%d (%.2fx)\nMode %s\nVideo %.0f fps\nGPU %s",
                     srcW, srcH, ow, oh, scale, MODE_NAMES[effectiveMode()], renderer.getFps(), glRenderer));
         } else {
-            pipelineInfo.setText("No video loaded\nGPU      " + glRenderer);
+            pipelineInfo.setText("No video loaded\nGPU " + glRenderer);
         }
     }
 
@@ -560,10 +639,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             settingsBtn.setVisibility(View.GONE);
         }
         playerFrame.setLayoutParams(lp);
-        getWindow().getDecorView().setSystemUiVisibility(land
-                ? View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                  | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                : View.SYSTEM_UI_FLAG_VISIBLE);
+        getWindow().getDecorView().setSystemUiVisibility(land ?
+                View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE :
+                View.SYSTEM_UI_FLAG_VISIBLE);
         fsBtn.setIconResource(land ? R.drawable.ic_fullscreen_exit : R.drawable.ic_fullscreen);
         layoutVideo();
     }
@@ -574,24 +652,46 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         float va = (srcW > 0 && srcH > 0) ? srcW * srcPar / srcH : 16f / 9f;
         float ca = (float) cw / ch;
         int w, h;
-        if (aspectMode == 0) {            // fit
-            if (ca > va) { h = ch; w = Math.round(ch * va); } else { w = cw; h = Math.round(cw / va); }
-        } else if (aspectMode == 1) {     // fill (crop)
-            if (ca > va) { w = cw; h = Math.round(cw / va); } else { h = ch; w = Math.round(ch * va); }
-        } else { w = cw; h = ch; }        // stretch
+        if (aspectMode == 0) { // fit
+            if (ca > va) {
+                h = ch;
+                w = Math.round(ch * va);
+            } else {
+                w = cw;
+                h = Math.round(cw / va);
+            }
+        } else if (aspectMode == 1) { // fill (crop)
+            if (ca > va) {
+                w = cw;
+                h = Math.round(cw / va);
+            } else {
+                h = ch;
+                w = Math.round(ch * va);
+            }
+        } else {
+            w = cw;
+            h = ch;
+        } // stretch
+
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) glView.getLayoutParams();
         if (lp.width != w || lp.height != h) {
-            lp.width = w; lp.height = h; lp.gravity = Gravity.CENTER;
+            lp.width = w;
+            lp.height = h;
+            lp.gravity = Gravity.CENTER;
             glView.setLayoutParams(lp);
         }
-        viewW = w; viewH = h;
+        viewW = w;
+        viewH = h;
         applyOutputSize();
     }
 
     private void applyOutputSize() {
         SurfaceHolder holder = glView.getHolder();
         int target = RES_H[resIndex];
-        if (target == 0 || viewW <= 0 || viewH <= 0) { holder.setSizeFromLayout(); return; }
+        if (target == 0 || viewW <= 0 || viewH <= 0) {
+            holder.setSizeFromLayout();
+            return;
+        }
         float asp = (float) viewW / viewH;
         int bh = target & ~1;
         int bw = Math.round(bh * asp) & ~1;
@@ -599,8 +699,13 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     }
 
     private void toggleFullscreen() {
-        if (fullscreen) { lockTarget = 2; setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT); }
-        else { lockTarget = 1; setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE); }
+        if (fullscreen) {
+            lockTarget = 2;
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+        } else {
+            lockTarget = 1;
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        }
     }
 
     private void showSettingsSheet() {
@@ -624,7 +729,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     @Override
     public void onSurfaceReady(final Surface surface) {
-        runOnUiThread(() -> { if (player != null) player.setVideoSurface(surface); });
+        runOnUiThread(() -> {
+            if (player != null) player.setVideoSurface(surface);
+        });
     }
 
     @Override
@@ -650,8 +757,11 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         i.setType(type);
-        try { startActivityForResult(i, req); }
-        catch (RuntimeException e) { Toast.makeText(this, "No file picker available", Toast.LENGTH_SHORT).show(); }
+        try {
+            startActivityForResult(i, req);
+        } catch (RuntimeException e) {
+            Toast.makeText(this, "No file picker available", Toast.LENGTH_SHORT).show();
+        }
     }
 
     @Override
@@ -660,8 +770,10 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         super.onActivityResult(req, res, data);
         if (res != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
-        try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
-        catch (RuntimeException ignored) { }
+        try {
+            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (RuntimeException ignored) {
+        }
         if (req == REQ_VIDEO) openUri(uri, true, 0);
         else if (req == REQ_SUBS) addSubtitle(uri);
     }
@@ -669,8 +781,12 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private String displayName(Uri uri) {
         if ("content".equals(uri.getScheme())) {
             try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-                if (c != null && c.moveToFirst()) { String n = c.getString(0); if (n != null) return n; }
-            } catch (RuntimeException ignored) { }
+                if (c != null && c.moveToFirst()) {
+                    String n = c.getString(0);
+                    if (n != null) return n;
+                }
+            } catch (RuntimeException ignored) {
+            }
         }
         String last = uri.getLastPathSegment();
         return last != null ? last : uri.toString();
@@ -696,16 +812,25 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     }
 
     private void showTrackDialog(final int type) {
-        if (!hasMedia) { Toast.makeText(this, "Open a video first", Toast.LENGTH_SHORT).show(); return; }
+        if (!hasMedia) {
+            Toast.makeText(this, "Open a video first", Toast.LENGTH_SHORT).show();
+            return;
+        }
         Tracks tracks = player.getCurrentTracks();
         final List<Tracks.Group> groups = new ArrayList<>();
-        for (Tracks.Group g : tracks.getGroups()) if (g.getType() == type && g.isSupported()) groups.add(g);
+        for (Tracks.Group g : tracks.getGroups())
+            if (g.getType() == type && g.isSupported()) groups.add(g);
         final boolean text = type == C.TRACK_TYPE_TEXT;
-        if (!text && groups.isEmpty()) { Toast.makeText(this, "No audio tracks to choose from", Toast.LENGTH_SHORT).show(); return; }
-
+        if (!text && groups.isEmpty()) {
+            Toast.makeText(this, "No audio tracks to choose from", Toast.LENGTH_SHORT).show();
+            return;
+        }
         List<String> labels = new ArrayList<>();
         int checked = -1;
-        if (text) { labels.add("Off"); if (!tracks.isTypeSelected(type)) checked = 0; }
+        if (text) {
+            labels.add("Off");
+            if (!tracks.isTypeSelected(type)) checked = 0;
+        }
         for (int i = 0; i < groups.size(); i++) {
             labels.add(trackLabel(groups.get(i), i));
             if (groups.get(i).isSelected()) checked = labels.size() - 1;
@@ -713,12 +838,14 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         final int loadIndex = labels.size();
         if (text) labels.add("Load subtitle file...");
         final int offset = text ? 1 : 0;
-
         new MaterialAlertDialogBuilder(this)
                 .setTitle(text ? "Subtitles" : "Audio track")
                 .setSingleChoiceItems(labels.toArray(new String[0]), checked, (d, which) -> {
                     d.dismiss();
-                    if (text && which == loadIndex) { pick("*/*", REQ_SUBS); return; }
+                    if (text && which == loadIndex) {
+                        pick("*/*", REQ_SUBS);
+                        return;
+                    }
                     TrackSelectionParameters.Builder pb = player.getTrackSelectionParameters().buildUpon();
                     if (text && which == 0) {
                         pb.setTrackTypeDisabled(type, true);
@@ -739,7 +866,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             name = new Locale(f.language).getDisplayLanguage();
         }
         if (name == null || name.isEmpty()) name = "Track " + (index + 1);
-        if (f.channelCount > 0 && g.getType() == C.TRACK_TYPE_AUDIO) name += "  (" + f.channelCount + " ch)";
+        if (f.channelCount > 0 && g.getType() == C.TRACK_TYPE_AUDIO) name += " (" + f.channelCount + " ch)";
         return name;
     }
 
@@ -751,9 +878,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         }
         String name = displayName(uri);
         String lower = name.toLowerCase(Locale.ROOT);
-        String mime = lower.endsWith(".vtt") ? MimeTypes.TEXT_VTT
-                : (lower.endsWith(".ass") || lower.endsWith(".ssa")) ? MimeTypes.TEXT_SSA
-                : MimeTypes.APPLICATION_SUBRIP;
+        String mime = lower.endsWith(".vtt") ? MimeTypes.TEXT_VTT : (lower.endsWith(".ass") || lower.endsWith(".ssa")) ? MimeTypes.TEXT_SSA : MimeTypes.APPLICATION_SUBRIP;
         List<MediaItem.SubtitleConfiguration> subs = new ArrayList<>(cur.localConfiguration.subtitleConfigurations);
         subs.add(new MediaItem.SubtitleConfiguration.Builder(uri)
                 .setMimeType(mime).setLanguage("und").setLabel(name)
