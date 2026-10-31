@@ -2,6 +2,7 @@ package com.neuralupscaler.app;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.net.Uri;
 
 import org.tensorflow.lite.Interpreter;
 import org.tensorflow.lite.Tensor;
@@ -22,16 +23,26 @@ final class SrEngine implements AutoCloseable {
     private final int[] outLut = new int[256]; // quantized output -> 0..255 pixel value
     final String backend;
 
-    SrEngine(Context ctx, String assetPath, boolean nnapi) throws Exception {
+    SrEngine(Context ctx, Object modelSource, boolean nnapi) throws Exception {
         ByteBuffer model;
-        try (InputStream in = ctx.getAssets().open(assetPath)) {
-            byte[] b = new byte[in.available()];
+        InputStream in;
+        
+        // Check if we are loading a custom Uri (from the picker) or a String (from assets)
+        if (modelSource instanceof Uri) {
+            in = ctx.getContentResolver().openInputStream((Uri) modelSource);
+        } else {
+            in = ctx.getAssets().open((String) modelSource);
+        }
+        
+        try (InputStream is = in) {
+            byte[] b = new byte[is.available()];
             int off = 0, n;
-            while (off < b.length && (n = in.read(b, off, b.length - off)) > 0) off += n;
+            while (off < b.length && (n = is.read(b, off, b.length - off)) > 0) off += n;
             model = ByteBuffer.allocateDirect(b.length).order(ByteOrder.nativeOrder());
             model.put(b);
             model.rewind();
         }
+        
         Interpreter tmp = null;
         String used = "CPU (XNNPACK)";
         if (nnapi) {
