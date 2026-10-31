@@ -17,6 +17,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+      - name: Fetch Qualcomm NPU libs
+        run: bash scripts/fetch_qnn_libs.sh
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon
       - name: Rename APK
