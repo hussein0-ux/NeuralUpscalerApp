@@ -1,10 +1,12 @@
 package com.neuralupscaler.app;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.SurfaceTexture;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
 import android.opengl.GLSurfaceView;
+import android.opengl.GLUtils;
 import android.opengl.Matrix;
 import android.util.Log;
 import android.view.Surface;
@@ -22,14 +24,6 @@ import java.util.regex.Pattern;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
-/**
- * Two-pass GPU video pipeline.
- *  Pass 1: decoder surface (external OES texture) -> RGBA texture at source resolution.
- *  Pass 2: upscaler (bilinear / bicubic / Snapdragon GSR) -> output surface at the chosen output resolution.
- *
- * The intermediate texture is stored with memory row 0 = top of the image, which is the
- * convention the Snapdragon GSR shader expects.
- */
 public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFrameAvailableListener {
 
     public interface Callback {
@@ -37,99 +31,14 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         void onGlInfo(boolean gsrSupported, String renderer, String gsrError);
     }
 
-    public static final int MODE_BILINEAR = 0, MODE_BICUBIC = 1, MODE_GSR = 2;
+    public static final int MODE_BILINEAR = 0, MODE_BICUBIC = 1, MODE_GSR = 2, MODE_NEURAL = 3;
     private static final String TAG = "UpscaleRenderer";
 
-    // ---------- Pass 1 shaders (GLSL ES 1.00) ----------
-    private static final String OES_VERT = """
-            attribute vec2 aPos;
-            attribute vec2 aUv;
-            uniform mat4 uTexMat;
-            varying vec2 vUv;
-            void main() {
-              gl_Position = vec4(aPos, 0.0, 1.0);
-              vUv = (uTexMat * vec4(aUv, 0.0, 1.0)).xy;
-            }
-            """;
-    private static final String OES_FRAG = """
-            #extension GL_OES_EGL_image_external : require
-            precision mediump float;
-            varying vec2 vUv;
-            uniform samplerExternalOES uTex;
-            void main() { gl_FragColor = texture2D(uTex, vUv); }
-            """;
+    private static final String OES_VERT = "attribute vec2 aPos;\nattribute vec2 aUv;\nuniform mat4 uTexMat;\nvarying vec2 vUv;\nvoid main() {\n  gl_Position = vec4(aPos, 0.0, 1.0);\n  vUv = (uTexMat * vec4(aUv, 0.0, 1.0)).xy;\n}";
+    private static final String OES_FRAG = "#extension GL_OES_EGL_image_external : require\nprecision mediump float;\nvarying vec2 vUv;\nuniform samplerExternalOES uTex;\nvoid main() { gl_FragColor = texture2D(uTex, vUv); }";
+    private static final String UP_VERT_BODY = "layout(location = 0) in vec2 aPos;\nlayout(location = 1) in vec2 aUv;\nout highp vec4 in_TEXCOORD0;\nvoid main() {\n  gl_Position = vec4(aPos, 0.0, 1.0);\n  in_TEXCOORD0 = vec4(aUv, 0.0, 0.0);\n}";
+    private static final String CUBIC_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D ps0;\nuniform vec4 ViewportInfo;\nuniform vec2 uOutStep;\nuniform int uMode;\nuniform float uSharp;\nout vec4 outColor;\nvec3 fetch(vec2 p) { return textureLod(ps0, p, 0.0).rgb; }\nvec3 bicubic(vec2 uv) {\n  vec2 texSize = ViewportInfo.zw;\n  vec2 pos = uv * texSize;\n  vec2 center = floor(pos - 0.5) + 0.5;\n  vec2 f = pos - center;\n  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n  vec2 w3 = f * f * (-0.5 + 0.5 * f);\n  vec2 w12 = w1 + w2;\n  vec2 off = w2 / w12;\n  vec2 t0 = (center - 1.0) / texSize;\n  vec2 t3 = (center + 2.0) / texSize;\n  vec2 t12 = (center + off) / texSize;\n  vec3 r = vec3(0.0);\n  r += fetch(vec2(t0.x, t0.y)) * (w0.x * w0.y);\n  r += fetch(vec2(t12.x, t0.y)) * (w12.x * w0.y);\n  r += fetch(vec2(t3.x, t0.y)) * (w3.x * w0.y);\n  r += fetch(vec2(t0.x, t12.y)) * (w0.x * w12.y);\n  r += fetch(vec2(t12.x, t12.y)) * (w12.x * w12.y);\n  r += fetch(vec2(t3.x, t12.y)) * (w3.x * w12.y);\n  r += fetch(vec2(t0.x, t3.y)) * (w0.x * w3.y);\n  r += fetch(vec2(t12.x, t3.y)) * (w12.x * w3.y);\n  r += fetch(vec2(t3.x, t3.y)) * (w3.x * w3.y);\n  return clamp(r, 0.0, 1.0);\n}\nvoid main() {\n  vec2 uv = in_TEXCOORD0.xy;\n  if (uMode == 0) { outColor = vec4(fetch(uv), 1.0); return; }\n  vec3 c = bicubic(uv);\n  if (uSharp > 0.001) {\n    vec3 a = fetch(uv - vec2(uOutStep.x, 0.0));\n    vec3 b = fetch(uv + vec2(uOutStep.x, 0.0));\n    vec3 d = fetch(uv - vec2(0.0, uOutStep.y));\n    vec3 e = fetch(uv + vec2(0.0, uOutStep.y));\n    vec3 avg = (a + b + d + e) * 0.25;\n    vec3 mn = min(min(a, b), min(d, e));\n    vec3 mx = max(max(a, b), max(d, e));\n    vec3 s = c + uSharp * (c - avg);\n    s = clamp(s, min(mn, c) - 0.06, max(mx, c) + 0.06);\n    c = clamp(s, 0.0, 1.0);\n  }\n  outColor = vec4(c, 1.0);\n}";
 
-    // ---------- Pass 2 vertex shader (version prefix added at build time) ----------
-    private static final String UP_VERT_BODY = """
-            layout(location = 0) in vec2 aPos;
-            layout(location = 1) in vec2 aUv;
-            out highp vec4 in_TEXCOORD0;
-            void main() {
-              gl_Position = vec4(aPos, 0.0, 1.0);
-              in_TEXCOORD0 = vec4(aUv, 0.0, 0.0);
-            }
-            """;
-
-    // ---------- Pass 2: bilinear / bicubic (Catmull-Rom) with adaptive sharpening ----------
-    private static final String CUBIC_FRAG = """
-            #version 300 es
-            precision highp float;
-            in highp vec4 in_TEXCOORD0;
-            uniform highp sampler2D ps0;
-            uniform vec4 ViewportInfo;   // xy = 1/srcSize, zw = srcSize
-            uniform vec2 uOutStep;       // 1/outputSize
-            uniform int uMode;
-            uniform float uSharp;
-            out vec4 outColor;
-            vec3 fetch(vec2 p) { return textureLod(ps0, p, 0.0).rgb; }
-            vec3 bicubic(vec2 uv) {
-              vec2 texSize = ViewportInfo.zw;
-              vec2 pos = uv * texSize;
-              vec2 center = floor(pos - 0.5) + 0.5;
-              vec2 f = pos - center;
-              vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-              vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-              vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-              vec2 w3 = f * f * (-0.5 + 0.5 * f);
-              vec2 w12 = w1 + w2;
-              vec2 off = w2 / w12;
-              vec2 t0 = (center - 1.0) / texSize;
-              vec2 t3 = (center + 2.0) / texSize;
-              vec2 t12 = (center + off) / texSize;
-              vec3 r = vec3(0.0);
-              r += fetch(vec2(t0.x, t0.y)) * (w0.x * w0.y);
-              r += fetch(vec2(t12.x, t0.y)) * (w12.x * w0.y);
-              r += fetch(vec2(t3.x, t0.y)) * (w3.x * w0.y);
-              r += fetch(vec2(t0.x, t12.y)) * (w0.x * w12.y);
-              r += fetch(vec2(t12.x, t12.y)) * (w12.x * w12.y);
-              r += fetch(vec2(t3.x, t12.y)) * (w3.x * w12.y);
-              r += fetch(vec2(t0.x, t3.y)) * (w0.x * w3.y);
-              r += fetch(vec2(t12.x, t3.y)) * (w12.x * w3.y);
-              r += fetch(vec2(t3.x, t3.y)) * (w3.x * w3.y);
-              return clamp(r, 0.0, 1.0);
-            }
-            void main() {
-              vec2 uv = in_TEXCOORD0.xy;
-              if (uMode == 0) { outColor = vec4(fetch(uv), 1.0); return; }
-              vec3 c = bicubic(uv);
-              if (uSharp > 0.001) {
-                vec3 a = fetch(uv - vec2(uOutStep.x, 0.0));
-                vec3 b = fetch(uv + vec2(uOutStep.x, 0.0));
-                vec3 d = fetch(uv - vec2(0.0, uOutStep.y));
-                vec3 e = fetch(uv + vec2(0.0, uOutStep.y));
-                vec3 avg = (a + b + d + e) * 0.25;
-                vec3 mn = min(min(a, b), min(d, e));
-                vec3 mx = max(max(a, b), max(d, e));
-                vec3 s = c + uSharp * (c - avg);
-                s = clamp(s, min(mn, c) - 0.06, max(mx, c) + 0.06);
-                c = clamp(s, 0.0, 1.0);
-              }
-              outColor = vec4(c, 1.0);
-            }
-            """;
-
-    // Full-screen quad. Row 0 of the framebuffer (clip y = -1) maps to the TOP of the image (uv v = 1 in GL
-    // convention); the same mapping reads that texture back with v = 1 at the bottom of the screen.
     private static final float[] QUAD = {
             -1f, -1f, 0f, 1f,
              1f, -1f, 1f, 1f,
@@ -160,6 +69,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private volatile float fps;
     private long fpsStart;
     private int fpsCount;
+    
+    private SrEngine neuralEngine;
+    private int neuralTex;
+    private ByteBuffer readBuf;
+    private Bitmap readBmp;
 
     public UpscaleRenderer(Context ctx, GLSurfaceView view, Callback callback) {
         this.ctx = ctx.getApplicationContext();
@@ -176,15 +90,16 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     public int getOutW() { return outW; }
     public int getOutH() { return outH; }
     public float getFps() { return fps; }
-
-    // ---------------------------------------------------------------- GL lifecycle
+    
+    public void setNeuralEngine(SrEngine eng) { this.neuralEngine = eng; }
+    public SrEngine getNeuralEngine() { return neuralEngine; }
 
     @Override
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         if (surfaceTexture != null) surfaceTexture.release();
         if (surface != null) surface.release();
         surfaceTexture = null; surface = null; hasFrame = false;
-        fbo = 0; fboTex = 0; fboW = 0; fboH = 0; fboDirty = true;
+        fbo = 0; fboTex = 0; fboW = 0; fboH = 0; fboDirty = true; neuralTex = 0;
         frameAvailable.set(false);
 
         int[] t = new int[1];
@@ -264,7 +179,6 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (!hasFrame || sw <= 0 || sh <= 0 || surfW <= 0 || surfH <= 0 || progOes == 0) return;
         if (!ensureFbo(sw, sh)) return;
 
-        // ---- Pass 1: OES -> source-resolution texture
         if (newFrame || fboDirty) {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
             GLES20.glViewport(0, 0, fboW, fboH);
@@ -285,10 +199,58 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             }
         }
 
-        // ---- Pass 2: upscale to the output surface
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
         GLES20.glViewport(0, 0, surfW, surfH);
         int m = mode;
+        
+        if (m == MODE_NEURAL && neuralEngine != null) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
+            if (readBuf == null || readBuf.capacity() != fboW * fboH * 4) {
+                readBuf = ByteBuffer.allocateDirect(fboW * fboH * 4);
+                if (readBmp != null) readBmp.recycle();
+                readBmp = Bitmap.createBitmap(fboW, fboH, Bitmap.Config.ARGB_8888);
+            }
+            readBuf.rewind();
+            GLES20.glReadPixels(0, 0, fboW, fboH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, readBuf);
+            readBuf.rewind();
+            readBmp.copyPixelsFromBuffer(readBuf);
+            
+            Bitmap upBmp = neuralEngine.upscale(readBmp, null);
+            
+            if (neuralTex == 0) {
+                int[] tex = new int[1];
+                GLES20.glGenTextures(1, tex, 0);
+                neuralTex = tex[0];
+            }
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, neuralTex);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, upBmp, 0);
+            
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            GLES20.glViewport(0, 0, surfW, surfH);
+            GLES20.glClearColor(0f, 0f, 0f, 1f);
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+
+            GLES20.glUseProgram(progCubic);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, neuralTex);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "ps0"), 0);
+            float[] vi = {1f / upBmp.getWidth(), 1f / upBmp.getHeight(), (float)upBmp.getWidth(), (float)upBmp.getHeight()};
+            GLES20.glUniform4fv(GLES20.glGetUniformLocation(progCubic, "ViewportInfo"), 1, vi, 0);
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uOutStep"), 1f / surfW, 1f / surfH);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uMode"), 0); 
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(progCubic, "uSharp"), 0f);
+            drawQuad();
+
+            upBmp.recycle();
+            return;
+        } else if (m == MODE_NEURAL) {
+            m = MODE_BICUBIC; 
+        }
+
         int prog = (m == MODE_GSR && progGsr != 0) ? progGsr : progCubic;
         if (prog == 0) return;
         GLES20.glUseProgram(prog);
@@ -306,8 +268,6 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         }
         drawQuad();
     }
-
-    // ---------------------------------------------------------------- helpers
 
     private boolean ensureFbo(int w, int h) {
         if (fbo != 0 && fboW == w && fboH == h) return true;
