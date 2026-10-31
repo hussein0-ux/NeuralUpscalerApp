@@ -9,13 +9,13 @@ android {
 
     defaultConfig {
         applicationId "com.neuralupscaler.app"
-        minSdk 31
+        minSdk 31 // LiteRT NPU needs API 31+
         targetSdk 34
         versionCode 3
         versionName "3.1"
-        ndk { abiFilters 'arm64-v8a' }
+        ndk { abiFilters 'arm64-v8a' } // NPU runtime is arm64 only
     }
-    packaging { jniLibs { useLegacyPackaging = true } }
+    packaging { jniLibs { useLegacyPackaging = true } } // needed by Qualcomm NPU runtime libs
 
     buildTypes {
         release { minifyEnabled false }
@@ -29,8 +29,9 @@ android {
 }
 
 dependencies {
-    implementation 'com.google.ai.edge.litert:litert:2.3.0'
-    implementation 'com.google.ai.edge.litert:litert-gpu:2.3.0'
+    implementation 'com.google.ai.edge.litert:litert:2.3.0'      // Interpreter + CompiledModel
+    implementation 'com.google.ai.edge.litert:litert-gpu:2.3.0'  // GPU accelerator (also the NPU fallback)
+    implementation 'com.google.ai.edge.litert:litert-npu-runtime-qualcomm:2.3.0' // Qualcomm NPU dispatch + compiler plugin
     implementation 'androidx.media3:media3-exoplayer:1.4.1'
     implementation 'androidx.media3:media3-exoplayer-hls:1.4.1'
     implementation 'androidx.media3:media3-common:1.4.1'
