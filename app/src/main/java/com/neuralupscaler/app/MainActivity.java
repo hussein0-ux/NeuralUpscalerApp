@@ -133,6 +133,14 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                         }
                         final SrEngine ok = engine;
                         final float budget = 1000f / Math.max(1f, fps) * 0.7f;
+                        String t = "";
+                        if (ok.isFullFrame()) { // benchmark is cached by realtimeVerdict, so this is instant
+                            NpuRunner r = ok.npuRunner();
+                            t = String.format(Locale.US, "\nModel input %dx%d -> %dx%d\n%.1f ms/frame [write %.1f | NPU %.1f | read %.1f]",
+                                    ok.tileW, ok.tileH, ok.tileW * ok.scale, ok.tileH * ok.scale,
+                                    ok.benchmarkFullFrameMs(), r.getTWrite(), r.getTRun(), r.getTRead());
+                        }
+                        final String readyMsg = String.format(Locale.US, "Neural ready: %dx, %s", ok.scale, ok.backend) + t;
                         glView.queueEvent(() -> {
                             SrEngine old = renderer.getNeuralEngine();
                             renderer.setNeuralEngine(ok, budget);
@@ -142,7 +150,12 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                             runOnUiThread(() -> {
                                 saveSettings();
                                 syncSettingsUi();
-                                Toast.makeText(this, String.format(Locale.US, "Neural ready: %dx, %s", ok.scale, ok.backend), Toast.LENGTH_LONG).show();
+                                android.widget.TextView tv = new android.widget.TextView(this);
+                                tv.setText(readyMsg);
+                                tv.setTextIsSelectable(true);
+                                tv.setPadding(48, 32, 48, 0);
+                                new android.app.AlertDialog.Builder(this).setTitle("Neural ready").setView(tv)
+                                        .setPositiveButton("OK", null).show();
                             });
                         });
                     } catch (Throwable e) {
