@@ -37,6 +37,8 @@ final class SrEngine implements AutoCloseable {
     final int tileW, tileH, scale;
     /** true = model tensors are planar [1,3,H,W] (AI Hub QuickSRNet export); false = interleaved [1,H,W,3]. */
     final boolean nchw;
+    /** true = int8 model (raw signed bytes go to/from the NPU; the GPU handles the sign). */
+    final boolean signed;
 
     // Reused across frames: no per-frame allocation.
     private final ByteBuffer inBuf, outBuf;
@@ -104,15 +106,15 @@ final class SrEngine implements AutoCloseable {
         // int8 is handled by shifting everything by +128 so the rest of the pipeline stays "unsigned":
         // zero-points get +128 here, and NpuRunner flips the sign bit of every byte at the NPU boundary.
         final int zpShift = s8 ? 128 : 0;
-        if (s8 && npu == null)
-            throw new IllegalArgumentException("int8 models need the NPU path (CPU fallback: " + backend + ").");
-        if (npu != null) npu.setSigned(s8);
+        signed = s8;
         tileH = nchw ? is[2] : is[1];
         tileW = nchw ? is[3] : is[2];
         int oH = nchw ? os[2] : os[1], oW = nchw ? os[3] : os[2];
         if (oH % tileH != 0 || oW % tileW != 0 || oH / tileH != oW / tileW)
             throw new IllegalArgumentException("Unsupported output shape " + Arrays.toString(os));
         scale = oH / tileH;
+        if (signed && !(npu != null && tileW >= 480 && tileH >= 270))
+            throw new IllegalArgumentException("int8 models are only supported as full-frame NPU models (" + backend + ").");
         if (nchw && !(npu != null && tileW >= 480 && tileH >= 270 && tileW % 4 == 0))
             throw new IllegalArgumentException("Planar (NCHW) models are only supported as full-frame NPU models"
                     + " (NPU " + (npu != null ? "ok" : "unavailable: " + backend) + ", input " + tileW + "x" + tileH + ").");
