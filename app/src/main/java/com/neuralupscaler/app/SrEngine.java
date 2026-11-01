@@ -30,6 +30,8 @@ final class SrEngine implements AutoCloseable {
     private NpuRunner npu;            // Hexagon NPU path (null = CPU)
     private final int inZp;
     private final float inScale;
+    private final float outQScale;
+    private final int outQZp;
     private final int[] outLut = new int[256]; // quantized output -> 0..255 pixel value
     final String backend;
     final int tileW, tileH, scale;
@@ -102,6 +104,7 @@ final class SrEngine implements AutoCloseable {
         inZp = ti.quantizationParams().getZeroPoint();
         float osc = to.quantizationParams().getScale();
         int oz = to.quantizationParams().getZeroPoint();
+        outQScale = osc; outQZp = oz;
         for (int q = 0; q < 256; q++) {
             int v = Math.round((q - oz) * osc * 255f);
             outLut[q] = v < 0 ? 0 : Math.min(v, 255);
@@ -119,6 +122,47 @@ final class SrEngine implements AutoCloseable {
         if (inScale == 0f) return (byte) v;
         int q = Math.round(v / 255f / inScale) + inZp;
         return (byte) (q < 0 ? 0 : Math.min(q, 255));
+    }
+
+
+    // ---- full-frame NPU mode (model input is a whole frame, e.g. 960x540 / 1280x720 / 1920x1080) ----
+    boolean isFullFrame() { return npu != null && tileW >= 480 && tileH >= 270; }
+    NpuRunner npuRunner() { return npu; }
+    float inQScale() { return inScale == 0f ? 1f / 255f : inScale; }
+    int inQZp() { return inZp; }
+    float outQScale() { return outQScale; }
+    int outQZp() { return outQZp; }
+
+    private float fullFrameMs = -1f;
+
+    /** Median ms for write + NPU run + read-back of one full frame. Blocking: call off the GL/UI thread. */
+    float benchmarkFullFrameMs() {
+        if (fullFrameMs >= 0f) return fullFrameMs;
+        byte[] in = new byte[tileW * tileH * 3];
+        long[] t = new long[5];
+        for (int i = 0; i < 5; i++) {            // run 0 = warm-up
+            long s0 = System.nanoTime();
+            npu.run(in);
+            t[i] = System.nanoTime() - s0;
+        }
+        Arrays.sort(t, 1, 5);
+        fullFrameMs = t[3] / 1e6f;
+        return fullFrameMs;
+    }
+
+    private String fullFrameVerdict(int w, int h, int dispW, int dispH, float fps) {
+        float va = (float) w / h, ma = (float) tileW / tileH;
+        if (Math.abs(va - ma) / ma > 0.03f)
+            return String.format(Locale.US, "Video %dx%d doesn't match the model's aspect ratio (%dx%d).", w, h, tileW, tileH);
+        if ((tileW * 3) % 4 != 0)
+            return "Model input width must be a multiple of 4.";
+        float interval = 1000f / Math.max(1f, fps);
+        float est = benchmarkFullFrameMs();
+        float budget = interval * 0.6f;   // leave room for GPU passes and the output upload
+        if (est > budget)
+            return String.format(Locale.US, "Too slow for real time: %.1f ms/frame on the NPU vs %.0f ms budget at %.0f fps. Staying on GSR.",
+                    est, budget, fps);
+        return null;
     }
 
     boolean supports(int w, int h) { return w >= tileW && h >= tileH; }
@@ -157,6 +201,7 @@ final class SrEngine implements AutoCloseable {
      */
     String realtimeVerdict(int w, int h, int dispW, int dispH, float fps) {
         if (w <= 0 || h <= 0) return "Open a video first, then load the model.";
+        if (isFullFrame()) return fullFrameVerdict(w, h, dispW, dispH, fps);
         if (!supports(w, h))
             return String.format(Locale.US, "Video %dx%d is smaller than the model input %dx%d.", w, h, tileW, tileH);
         long outPx = (long) w * scale * (long) h * scale;

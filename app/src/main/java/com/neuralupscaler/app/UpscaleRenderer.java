@@ -37,7 +37,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private static final String OES_VERT = "attribute vec2 aPos;\nattribute vec2 aUv;\nuniform mat4 uTexMat;\nvarying vec2 vUv;\nvoid main() {\n  gl_Position = vec4(aPos, 0.0, 1.0);\n  vUv = (uTexMat * vec4(aUv, 0.0, 1.0)).xy;\n}";
     private static final String OES_FRAG = "#extension GL_OES_EGL_image_external : require\nprecision mediump float;\nvarying vec2 vUv;\nuniform samplerExternalOES uTex;\nvoid main() { gl_FragColor = texture2D(uTex, vUv); }";
     private static final String UP_VERT_BODY = "layout(location = 0) in vec2 aPos;\nlayout(location = 1) in vec2 aUv;\nout highp vec4 in_TEXCOORD0;\nvoid main() {\n  gl_Position = vec4(aPos, 0.0, 1.0);\n  in_TEXCOORD0 = vec4(aUv, 0.0, 0.0);\n}";
-    private static final String CUBIC_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D ps0;\nuniform vec4 ViewportInfo;\nuniform vec2 uOutStep;\nuniform int uMode;\nuniform float uSharp;\nout vec4 outColor;\nvec3 fetch(vec2 p) { return textureLod(ps0, p, 0.0).rgb; }\nvec3 bicubic(vec2 uv) {\n  vec2 texSize = ViewportInfo.zw;\n  vec2 pos = uv * texSize;\n  vec2 center = floor(pos - 0.5) + 0.5;\n  vec2 f = pos - center;\n  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n  vec2 w3 = f * f * (-0.5 + 0.5 * f);\n  vec2 w12 = w1 + w2;\n  vec2 off = w2 / w12;\n  vec2 t0 = (center - 1.0) / texSize;\n  vec2 t3 = (center + 2.0) / texSize;\n  vec2 t12 = (center + off) / texSize;\n  vec3 r = vec3(0.0);\n  r += fetch(vec2(t0.x, t0.y)) * (w0.x * w0.y);\n  r += fetch(vec2(t12.x, t0.y)) * (w12.x * w0.y);\n  r += fetch(vec2(t3.x, t0.y)) * (w3.x * w0.y);\n  r += fetch(vec2(t0.x, t12.y)) * (w0.x * w12.y);\n  r += fetch(vec2(t12.x, t12.y)) * (w12.x * w12.y);\n  r += fetch(vec2(t3.x, t12.y)) * (w3.x * w12.y);\n  r += fetch(vec2(t0.x, t3.y)) * (w0.x * w3.y);\n  r += fetch(vec2(t12.x, t3.y)) * (w12.x * w3.y);\n  r += fetch(vec2(t3.x, t3.y)) * (w3.x * w3.y);\n  return clamp(r, 0.0, 1.0);\n}\nvoid main() {\n  vec2 uv = in_TEXCOORD0.xy;\n  if (uMode == 0) { outColor = vec4(fetch(uv), 1.0); return; }\n  vec3 c = bicubic(uv);\n  if (uSharp > 0.001) {\n    vec3 a = fetch(uv - vec2(uOutStep.x, 0.0));\n    vec3 b = fetch(uv + vec2(uOutStep.x, 0.0));\n    vec3 d = fetch(uv - vec2(0.0, uOutStep.y));\n    vec3 e = fetch(uv + vec2(0.0, uOutStep.y));\n    vec3 avg = (a + b + d + e) * 0.25;\n    vec3 mn = min(min(a, b), min(d, e));\n    vec3 mx = max(max(a, b), max(d, e));\n    vec3 s = c + uSharp * (c - avg);\n    s = clamp(s, min(mn, c) - 0.06, max(mx, c) + 0.06);\n    c = clamp(s, 0.0, 1.0);\n  }\n  outColor = vec4(c, 1.0);\n}";
+    private static final String CUBIC_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D ps0;\nuniform vec4 ViewportInfo;\nuniform vec2 uOutStep;\nuniform int uMode;\nuniform float uSharp;\nuniform vec2 uAff;\nout vec4 outColor;\nvec3 fetch(vec2 p) { vec3 v = textureLod(ps0, p, 0.0).rgb; if (uAff.x != 0.0) v = v * uAff.x + uAff.y; return v; }\nvec3 bicubic(vec2 uv) {\n  vec2 texSize = ViewportInfo.zw;\n  vec2 pos = uv * texSize;\n  vec2 center = floor(pos - 0.5) + 0.5;\n  vec2 f = pos - center;\n  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n  vec2 w3 = f * f * (-0.5 + 0.5 * f);\n  vec2 w12 = w1 + w2;\n  vec2 off = w2 / w12;\n  vec2 t0 = (center - 1.0) / texSize;\n  vec2 t3 = (center + 2.0) / texSize;\n  vec2 t12 = (center + off) / texSize;\n  vec3 r = vec3(0.0);\n  r += fetch(vec2(t0.x, t0.y)) * (w0.x * w0.y);\n  r += fetch(vec2(t12.x, t0.y)) * (w12.x * w0.y);\n  r += fetch(vec2(t3.x, t0.y)) * (w3.x * w0.y);\n  r += fetch(vec2(t0.x, t12.y)) * (w0.x * w12.y);\n  r += fetch(vec2(t12.x, t12.y)) * (w12.x * w12.y);\n  r += fetch(vec2(t3.x, t12.y)) * (w3.x * w12.y);\n  r += fetch(vec2(t0.x, t3.y)) * (w0.x * w3.y);\n  r += fetch(vec2(t12.x, t3.y)) * (w12.x * w3.y);\n  r += fetch(vec2(t3.x, t3.y)) * (w3.x * w3.y);\n  return clamp(r, 0.0, 1.0);\n}\nvoid main() {\n  vec2 uv = in_TEXCOORD0.xy;\n  if (uMode == 0) { outColor = vec4(fetch(uv), 1.0); return; }\n  vec3 c = bicubic(uv);\n  if (uSharp > 0.001) {\n    vec3 a = fetch(uv - vec2(uOutStep.x, 0.0));\n    vec3 b = fetch(uv + vec2(uOutStep.x, 0.0));\n    vec3 d = fetch(uv - vec2(0.0, uOutStep.y));\n    vec3 e = fetch(uv + vec2(0.0, uOutStep.y));\n    vec3 avg = (a + b + d + e) * 0.25;\n    vec3 mn = min(min(a, b), min(d, e));\n    vec3 mx = max(max(a, b), max(d, e));\n    vec3 s = c + uSharp * (c - avg);\n    s = clamp(s, min(mn, c) - 0.06, max(mx, c) + 0.06);\n    c = clamp(s, 0.0, 1.0);\n  }\n  outColor = vec4(c, 1.0);\n}";
+
+    // Packs an RGB frame into RGBA texels that hold consecutive RGB bytes (width = 3/4 of the frame width),
+    // quantised for the model input. glReadPixels of this target is exactly the model's uint8 input tensor.
+    private static final String PACK_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D src;\nuniform vec2 uQ;\nout vec4 outColor;\nvoid main() {\n  ivec2 p = ivec2(gl_FragCoord.xy);\n  vec4 o = vec4(0.0);\n  for (int k = 0; k < 4; k++) {\n    int bi = p.x * 4 + k;\n    int px = bi / 3;\n    int ch = bi - px * 3;\n    vec3 c = texelFetch(src, ivec2(px, p.y), 0).rgb;\n    float v = ch == 0 ? c.r : (ch == 1 ? c.g : c.b);\n    o[k] = clamp(v / uQ.x + uQ.y, 0.0, 255.0) / 255.0;\n  }\n  outColor = o;\n}";
 
     private static final float[] QUAD = {
             -1f, -1f, 0f, 1f,
@@ -74,6 +78,13 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private int neuralTex, neuralTexW, neuralTexH;
     private ByteBuffer readBuf;
     private Bitmap readBmp, upBmp;
+    // full-frame NPU path
+    private NpuFramePipe pipe;
+    private int progPack, mdlFbo, mdlTex, packFbo, packTex, mdlW, mdlH, rgbTex, rgbTexW, rgbTexH;
+    private ByteBuffer packBuf, rgbUpload;
+    private boolean rgbValid;
+    private long frameSeq;
+    private int missStreak;
     private volatile boolean neuralReady;
     private volatile float neuralBudgetMs;
     private volatile float neuralMs;
@@ -99,7 +110,10 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     
     /** Call on the GL thread (glView.queueEvent). Pass null to disable. */
     public void setNeuralEngine(SrEngine eng, float budgetMs) {
+        if (pipe != null) { pipe.close(); pipe = null; }
         this.neuralEngine = eng;
+        if (eng != null && eng.isFullFrame()) pipe = new NpuFramePipe(eng.npuRunner(), eng.tileW * eng.tileH * 3);
+        rgbValid = false; missStreak = 0;
         this.neuralBudgetMs = budgetMs;
         this.neuralReady = eng != null;
         this.neuralEma = 0f; this.neuralSlowCount = 0; this.neuralDemotion = null;
@@ -116,6 +130,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (surface != null) surface.release();
         surfaceTexture = null; surface = null; hasFrame = false;
         fbo = 0; fboTex = 0; fboW = 0; fboH = 0; fboDirty = true; neuralTex = 0; neuralTexW = 0; neuralTexH = 0;
+        progPack = 0; mdlFbo = 0; mdlTex = 0; packFbo = 0; packTex = 0; mdlW = 0; mdlH = 0; rgbTex = 0; rgbTexW = 0; rgbTexH = 0; rgbValid = false;
         frameAvailable.set(false);
 
         int[] t = new int[1];
@@ -220,7 +235,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         int m = mode;
         
         if (m == MODE_NEURAL) {
-            if (neuralEngine != null && neuralReady && drawNeural()) return;
+            if (neuralEngine != null && neuralReady && (neuralEngine.isFullFrame() ? drawNeuralFull(newFrame) : drawNeural())) return;
             m = progGsr != 0 ? MODE_GSR : MODE_BICUBIC; // never stall: fall back to GSR
         }
 
@@ -236,6 +251,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uEdgeSharpness"), 1.0f + sharp);
         } else {
             GLES20.glUniform2f(GLES20.glGetUniformLocation(prog, "uOutStep"), 1f / surfW, 1f / surfH);
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(prog, "uAff"), 0f, 0f);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uMode"), m == MODE_BILINEAR ? 0 : 1);
             GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uSharp"), m == MODE_BILINEAR ? 0f : sharp * 0.8f);
         }
@@ -307,6 +323,149 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         } catch (Throwable t) {
             Log.e(TAG, "Neural draw failed", t);
             demote("Neural failed: " + t.getClass().getSimpleName() + ". Switched to GSR.");
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            return false;
+        }
+    }
+
+
+    private int[] makeFbo(int w, int h) {
+        int[] ids = new int[1];
+        GLES20.glGenTextures(1, ids, 0);
+        int tex = ids[0];
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glGenFramebuffers(1, ids, 0);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, ids[0]);
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, tex, 0);
+        if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE)
+            throw new IllegalStateException("FBO incomplete " + w + "x" + h);
+        return new int[]{ids[0], tex};
+    }
+
+    /**
+     * Full-frame NPU path: GPU scales the frame to the model input and packs it as raw RGB bytes, one bulk read
+     * feeds the NPU thread, the uint8 RGB result is uploaded as a texture. No per-pixel CPU loops.
+     * Returns false to fall back to GSR for this frame.
+     */
+    private boolean drawNeuralFull(boolean newFrame) {
+        try {
+            final SrEngine eng = neuralEngine;
+            final int mw = eng.tileW, mh = eng.tileH, sc = eng.scale;
+            if (pipe == null) return false;
+            if (pipe.error() != null) { demote("NPU failed: " + pipe.error().getClass().getSimpleName() + ". Switched to GSR."); return false; }
+            final long t0 = System.nanoTime();
+            final int ow = mw * sc, oh = mh * sc;
+
+            if (newFrame) {
+                if (progPack == 0) progPack = build("#version 300 es\n" + UP_VERT_BODY, PACK_FRAG);
+                if (mdlFbo == 0 || mdlW != mw || mdlH != mh) {
+                    int[] a = makeFbo(mw, mh); mdlFbo = a[0]; mdlTex = a[1];
+                    int[] b = makeFbo(mw * 3 / 4, mh); packFbo = b[0]; packTex = b[1];
+                    mdlW = mw; mdlH = mh;
+                    packBuf = ByteBuffer.allocateDirect(mw * 3 * mh);
+                }
+                // 1) frame -> model-size texture (bilinear), unless it already matches
+                int srcTex = fboTex;
+                if (fboW != mw || fboH != mh) {
+                    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, mdlFbo);
+                    GLES20.glViewport(0, 0, mw, mh);
+                    GLES20.glUseProgram(progCubic);
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTex);
+                    GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "ps0"), 0);
+                    GLES20.glUniform4f(GLES20.glGetUniformLocation(progCubic, "ViewportInfo"), 1f / fboW, 1f / fboH, fboW, fboH);
+                    GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uAff"), 0f, 0f);
+                    GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uMode"), 0);
+                    drawQuad();
+                    srcTex = mdlTex;
+                }
+                // 2) pack RGB bytes (quantised for the model input)
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, packFbo);
+                GLES20.glViewport(0, 0, mw * 3 / 4, mh);
+                GLES20.glUseProgram(progPack);
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex);
+                GLES20.glUniform1i(GLES20.glGetUniformLocation(progPack, "src"), 0);
+                GLES20.glUniform2f(GLES20.glGetUniformLocation(progPack, "uQ"), eng.inQScale(), (float) eng.inQZp());
+                drawQuad();
+                // 3) one bulk read = the model's input tensor
+                packBuf.clear();
+                GLES20.glReadPixels(0, 0, mw * 3 / 4, mh, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, packBuf);
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+                GLES20.glViewport(0, 0, surfW, surfH);
+
+                // 4) hand to the NPU thread and wait (bounded) so this frame is shown in sync
+                final long seq = ++frameSeq;
+                boolean ok = pipe.submit(packBuf, seq);
+                byte[] res = null;
+                if (ok) {
+                    float elapsed = (System.nanoTime() - t0) / 1e6f;
+                    long wait = (long) Math.max(2f, neuralBudgetMs - elapsed);
+                    res = pipe.await(seq, wait);
+                }
+                if (res == null) {
+                    rgbValid = false;
+                    if (++missStreak >= 12)
+                        demote(String.format(java.util.Locale.US, "NPU missed %d frames in a row (%.1f ms last run). Switched to GSR.", missStreak, pipe.npuMs()));
+                    return false;
+                }
+                missStreak = 0;
+                if (res.length != ow * oh * 3)
+                    throw new IllegalStateException("Unexpected output size " + res.length + " vs " + (ow * oh * 3));
+
+                // 5) upload uint8 RGB straight to a texture
+                if (rgbTex == 0 || rgbTexW != ow || rgbTexH != oh) {
+                    int[] id = new int[1];
+                    if (rgbTex != 0) GLES20.glDeleteTextures(1, new int[]{rgbTex}, 0);
+                    GLES20.glGenTextures(1, id, 0);
+                    rgbTex = id[0];
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
+                    GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGB, ow, oh, 0, GLES20.GL_RGB, GLES20.GL_UNSIGNED_BYTE, null);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                    rgbTexW = ow; rgbTexH = oh;
+                    rgbUpload = ByteBuffer.allocateDirect(ow * oh * 3);
+                }
+                rgbUpload.clear();
+                rgbUpload.put(res);
+                rgbUpload.flip();
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
+                GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+                GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, ow, oh, GLES20.GL_RGB, GLES20.GL_UNSIGNED_BYTE, rgbUpload);
+                GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4);
+                rgbValid = true;
+            }
+            if (!rgbValid || rgbTex == 0) return false;
+
+            // 6) draw the NPU frame to the screen (bicubic, with the model's output dequantisation)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            GLES20.glViewport(0, 0, surfW, surfH);
+            GLES20.glUseProgram(progCubic);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "ps0"), 0);
+            GLES20.glUniform4f(GLES20.glGetUniformLocation(progCubic, "ViewportInfo"), 1f / ow, 1f / oh, ow, oh);
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uOutStep"), 1f / surfW, 1f / surfH);
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uAff"), 255f * eng.outQScale(), -eng.outQZp() * eng.outQScale());
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uMode"), 1);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(progCubic, "uSharp"), 0f);
+            drawQuad();
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uAff"), 0f, 0f);
+
+            float ms = (System.nanoTime() - t0) / 1e6f;
+            neuralEma = neuralEma == 0f ? ms : neuralEma * 0.9f + ms * 0.1f;
+            neuralMs = neuralEma;
+            return true;
+        } catch (Throwable t) {
+            Log.e(TAG, "Full-frame NPU draw failed", t);
+            demote("NPU path failed: " + t.getClass().getSimpleName() + ". Switched to GSR.");
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
             return false;
         }
