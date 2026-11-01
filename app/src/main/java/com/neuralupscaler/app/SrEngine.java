@@ -35,6 +35,8 @@ final class SrEngine implements AutoCloseable {
     private final int[] outLut = new int[256]; // quantized output -> 0..255 pixel value
     final String backend;
     final int tileW, tileH, scale;
+    /** true = model tensors are planar [1,3,H,W] (AI Hub QuickSRNet export); false = interleaved [1,H,W,3]. */
+    final boolean nchw;
 
     // Reused across frames: no per-frame allocation.
     private final ByteBuffer inBuf, outBuf;
@@ -88,17 +90,24 @@ final class SrEngine implements AutoCloseable {
 
         Tensor ti = itp.getInputTensor(0), to = itp.getOutputTensor(0);
         int[] is = ti.shape(), os = to.shape();
-        if (is.length != 4 || is[3] != 3 || os.length != 4 || os[3] != 3)
-            throw new IllegalArgumentException("Expected NHWC RGB tensors, got "
-                    + Arrays.toString(is) + " -> " + Arrays.toString(os));
+        boolean nhwcIn = is.length == 4 && is[3] == 3, nhwcOut = os.length == 4 && os[3] == 3;
+        boolean nchwIn = is.length == 4 && is[1] == 3, nchwOut = os.length == 4 && os[1] == 3;
+        if (nhwcIn && nhwcOut) nchw = false;
+        else if (nchwIn && nchwOut) nchw = true;
+        else throw new IllegalArgumentException("Expected RGB tensors (NHWC or NCHW), got "
+                + Arrays.toString(is) + " -> " + Arrays.toString(os));
         if (ti.dataType() != DataType.UINT8 || to.dataType() != DataType.UINT8)
             throw new IllegalArgumentException("Model must be uint8 (w8a8) in/out, got "
                     + ti.dataType() + " -> " + to.dataType());
-        tileH = is[1];
-        tileW = is[2];
-        if (os[1] % tileH != 0 || os[2] % tileW != 0 || os[1] / tileH != os[2] / tileW)
+        tileH = nchw ? is[2] : is[1];
+        tileW = nchw ? is[3] : is[2];
+        int oH = nchw ? os[2] : os[1], oW = nchw ? os[3] : os[2];
+        if (oH % tileH != 0 || oW % tileW != 0 || oH / tileH != oW / tileW)
             throw new IllegalArgumentException("Unsupported output shape " + Arrays.toString(os));
-        scale = os[1] / tileH;
+        scale = oH / tileH;
+        if (nchw && !(npu != null && tileW >= 480 && tileH >= 270 && tileW % 4 == 0))
+            throw new IllegalArgumentException("Planar (NCHW) models are only supported as full-frame NPU models"
+                    + " (NPU " + (npu != null ? "ok" : "unavailable: " + backend) + ", input " + tileW + "x" + tileH + ").");
 
         inScale = ti.quantizationParams().getScale();
         inZp = ti.quantizationParams().getZeroPoint();

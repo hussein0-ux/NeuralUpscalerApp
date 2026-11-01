@@ -37,10 +37,12 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private static final String OES_VERT = "attribute vec2 aPos;\nattribute vec2 aUv;\nuniform mat4 uTexMat;\nvarying vec2 vUv;\nvoid main() {\n  gl_Position = vec4(aPos, 0.0, 1.0);\n  vUv = (uTexMat * vec4(aUv, 0.0, 1.0)).xy;\n}";
     private static final String OES_FRAG = "#extension GL_OES_EGL_image_external : require\nprecision mediump float;\nvarying vec2 vUv;\nuniform samplerExternalOES uTex;\nvoid main() { gl_FragColor = texture2D(uTex, vUv); }";
     private static final String UP_VERT_BODY = "layout(location = 0) in vec2 aPos;\nlayout(location = 1) in vec2 aUv;\nout highp vec4 in_TEXCOORD0;\nvoid main() {\n  gl_Position = vec4(aPos, 0.0, 1.0);\n  in_TEXCOORD0 = vec4(aUv, 0.0, 0.0);\n}";
-    private static final String CUBIC_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D ps0;\nuniform vec4 ViewportInfo;\nuniform vec2 uOutStep;\nuniform int uMode;\nuniform float uSharp;\nuniform vec2 uAff;\nout vec4 outColor;\nvec3 fetch(vec2 p) { vec3 v = textureLod(ps0, p, 0.0).rgb; if (uAff.x != 0.0) v = v * uAff.x + uAff.y; return v; }\nvec3 bicubic(vec2 uv) {\n  vec2 texSize = ViewportInfo.zw;\n  vec2 pos = uv * texSize;\n  vec2 center = floor(pos - 0.5) + 0.5;\n  vec2 f = pos - center;\n  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n  vec2 w3 = f * f * (-0.5 + 0.5 * f);\n  vec2 w12 = w1 + w2;\n  vec2 off = w2 / w12;\n  vec2 t0 = (center - 1.0) / texSize;\n  vec2 t3 = (center + 2.0) / texSize;\n  vec2 t12 = (center + off) / texSize;\n  vec3 r = vec3(0.0);\n  r += fetch(vec2(t0.x, t0.y)) * (w0.x * w0.y);\n  r += fetch(vec2(t12.x, t0.y)) * (w12.x * w0.y);\n  r += fetch(vec2(t3.x, t0.y)) * (w3.x * w0.y);\n  r += fetch(vec2(t0.x, t12.y)) * (w0.x * w12.y);\n  r += fetch(vec2(t12.x, t12.y)) * (w12.x * w12.y);\n  r += fetch(vec2(t3.x, t12.y)) * (w3.x * w12.y);\n  r += fetch(vec2(t0.x, t3.y)) * (w0.x * w3.y);\n  r += fetch(vec2(t12.x, t3.y)) * (w12.x * w3.y);\n  r += fetch(vec2(t3.x, t3.y)) * (w3.x * w3.y);\n  return clamp(r, 0.0, 1.0);\n}\nvoid main() {\n  vec2 uv = in_TEXCOORD0.xy;\n  if (uMode == 0) { outColor = vec4(fetch(uv), 1.0); return; }\n  vec3 c = bicubic(uv);\n  if (uSharp > 0.001) {\n    vec3 a = fetch(uv - vec2(uOutStep.x, 0.0));\n    vec3 b = fetch(uv + vec2(uOutStep.x, 0.0));\n    vec3 d = fetch(uv - vec2(0.0, uOutStep.y));\n    vec3 e = fetch(uv + vec2(0.0, uOutStep.y));\n    vec3 avg = (a + b + d + e) * 0.25;\n    vec3 mn = min(min(a, b), min(d, e));\n    vec3 mx = max(max(a, b), max(d, e));\n    vec3 s = c + uSharp * (c - avg);\n    s = clamp(s, min(mn, c) - 0.06, max(mx, c) + 0.06);\n    c = clamp(s, 0.0, 1.0);\n  }\n  outColor = vec4(c, 1.0);\n}";
+    private static final String CUBIC_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D ps0;\nuniform vec4 ViewportInfo;\nuniform vec2 uOutStep;\nuniform int uMode;\nuniform float uSharp;\nuniform vec2 uAff;\nuniform int uPlanar;\nout vec4 outColor;\nvec3 fetch(vec2 p) { vec3 v; if (uPlanar != 0) { float ih = ViewportInfo.y; float y = clamp(p.y, 0.5 * ih, 1.0 - 0.5 * ih); v = vec3(textureLod(ps0, vec2(p.x, y / 3.0), 0.0).r, textureLod(ps0, vec2(p.x, (y + 1.0) / 3.0), 0.0).r, textureLod(ps0, vec2(p.x, (y + 2.0) / 3.0), 0.0).r); } else { v = textureLod(ps0, p, 0.0).rgb; } if (uAff.x != 0.0) v = v * uAff.x + uAff.y; return v; }\nvec3 bicubic(vec2 uv) {\n  vec2 texSize = ViewportInfo.zw;\n  vec2 pos = uv * texSize;\n  vec2 center = floor(pos - 0.5) + 0.5;\n  vec2 f = pos - center;\n  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n  vec2 w3 = f * f * (-0.5 + 0.5 * f);\n  vec2 w12 = w1 + w2;\n  vec2 off = w2 / w12;\n  vec2 t0 = (center - 1.0) / texSize;\n  vec2 t3 = (center + 2.0) / texSize;\n  vec2 t12 = (center + off) / texSize;\n  vec3 r = vec3(0.0);\n  r += fetch(vec2(t0.x, t0.y)) * (w0.x * w0.y);\n  r += fetch(vec2(t12.x, t0.y)) * (w12.x * w0.y);\n  r += fetch(vec2(t3.x, t0.y)) * (w3.x * w0.y);\n  r += fetch(vec2(t0.x, t12.y)) * (w0.x * w12.y);\n  r += fetch(vec2(t12.x, t12.y)) * (w12.x * w12.y);\n  r += fetch(vec2(t3.x, t12.y)) * (w3.x * w12.y);\n  r += fetch(vec2(t0.x, t3.y)) * (w0.x * w3.y);\n  r += fetch(vec2(t12.x, t3.y)) * (w12.x * w3.y);\n  r += fetch(vec2(t3.x, t3.y)) * (w3.x * w3.y);\n  return clamp(r, 0.0, 1.0);\n}\nvoid main() {\n  vec2 uv = in_TEXCOORD0.xy;\n  if (uMode == 0) { outColor = vec4(fetch(uv), 1.0); return; }\n  vec3 c = bicubic(uv);\n  if (uSharp > 0.001) {\n    vec3 a = fetch(uv - vec2(uOutStep.x, 0.0));\n    vec3 b = fetch(uv + vec2(uOutStep.x, 0.0));\n    vec3 d = fetch(uv - vec2(0.0, uOutStep.y));\n    vec3 e = fetch(uv + vec2(0.0, uOutStep.y));\n    vec3 avg = (a + b + d + e) * 0.25;\n    vec3 mn = min(min(a, b), min(d, e));\n    vec3 mx = max(max(a, b), max(d, e));\n    vec3 s = c + uSharp * (c - avg);\n    s = clamp(s, min(mn, c) - 0.06, max(mx, c) + 0.06);\n    c = clamp(s, 0.0, 1.0);\n  }\n  outColor = vec4(c, 1.0);\n}";
 
     // Packs an RGB frame into RGBA texels that hold consecutive RGB bytes (width = 3/4 of the frame width),
     // quantised for the model input. glReadPixels of this target is exactly the model's uint8 input tensor.
+    // Planar (NCHW) pack: output texel (x, y) holds bytes x*4..x*4+3 of row (y % H) of channel (y / H).
+    private static final String PACK_FRAG_NCHW = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D src;\nuniform vec2 uQ;\nout vec4 outColor;\nvoid main() {\n  ivec2 p = ivec2(gl_FragCoord.xy);\n  int H = textureSize(src, 0).y;\n  int ch = p.y / H;\n  int row = p.y - ch * H;\n  vec4 o = vec4(0.0);\n  for (int k = 0; k < 4; k++) {\n    vec3 c = texelFetch(src, ivec2(p.x * 4 + k, row), 0).rgb;\n    float v = ch == 0 ? c.r : (ch == 1 ? c.g : c.b);\n    o[k] = clamp(v / uQ.x + uQ.y, 0.0, 255.0) / 255.0;\n  }\n  outColor = o;\n}";
     private static final String PACK_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D src;\nuniform vec2 uQ;\nout vec4 outColor;\nvoid main() {\n  ivec2 p = ivec2(gl_FragCoord.xy);\n  vec4 o = vec4(0.0);\n  for (int k = 0; k < 4; k++) {\n    int bi = p.x * 4 + k;\n    int px = bi / 3;\n    int ch = bi - px * 3;\n    vec3 c = texelFetch(src, ivec2(px, p.y), 0).rgb;\n    float v = ch == 0 ? c.r : (ch == 1 ? c.g : c.b);\n    o[k] = clamp(v / uQ.x + uQ.y, 0.0, 255.0) / 255.0;\n  }\n  outColor = o;\n}";
 
     private static final float[] QUAD = {
@@ -360,12 +362,14 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             if (pipe.error() != null) { demote("NPU failed: " + pipe.error().getClass().getSimpleName() + ". Switched to GSR."); return false; }
             final long t0 = System.nanoTime();
             final int ow = mw * sc, oh = mh * sc;
+            final int packW = eng.nchw ? mw / 4 : mw * 3 / 4, packH = eng.nchw ? mh * 3 : mh;
+            final int texH = eng.nchw ? oh * 3 : oh; // planar output is uploaded as one 3-plane luminance texture
 
             if (newFrame) {
-                if (progPack == 0) progPack = build("#version 300 es\n" + UP_VERT_BODY, PACK_FRAG);
+                if (progPack == 0) progPack = build("#version 300 es\n" + UP_VERT_BODY, eng.nchw ? PACK_FRAG_NCHW : PACK_FRAG);
                 if (mdlFbo == 0 || mdlW != mw || mdlH != mh) {
                     int[] a = makeFbo(mw, mh); mdlFbo = a[0]; mdlTex = a[1];
-                    int[] b = makeFbo(mw * 3 / 4, mh); packFbo = b[0]; packTex = b[1];
+                    int[] b = makeFbo(packW, packH); packFbo = b[0]; packTex = b[1];
                     mdlW = mw; mdlH = mh;
                     packBuf = ByteBuffer.allocateDirect(mw * 3 * mh);
                 }
@@ -381,12 +385,13 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                     GLES20.glUniform4f(GLES20.glGetUniformLocation(progCubic, "ViewportInfo"), 1f / fboW, 1f / fboH, fboW, fboH);
                     GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uAff"), 0f, 0f);
                     GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uMode"), 0);
+                    GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uPlanar"), 0);
                     drawQuad();
                     srcTex = mdlTex;
                 }
                 // 2) pack RGB bytes (quantised for the model input)
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, packFbo);
-                GLES20.glViewport(0, 0, mw * 3 / 4, mh);
+                GLES20.glViewport(0, 0, packW, packH);
                 GLES20.glUseProgram(progPack);
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, srcTex);
@@ -395,7 +400,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 drawQuad();
                 // 3) one bulk read = the model's input tensor
                 packBuf.clear();
-                GLES20.glReadPixels(0, 0, mw * 3 / 4, mh, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, packBuf);
+                GLES20.glReadPixels(0, 0, packW, packH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, packBuf);
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
                 GLES20.glViewport(0, 0, surfW, surfH);
 
@@ -419,18 +424,21 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                     throw new IllegalStateException("Unexpected output size " + res.length + " vs " + (ow * oh * 3));
 
                 // 5) upload uint8 RGB straight to a texture
-                if (rgbTex == 0 || rgbTexW != ow || rgbTexH != oh) {
+                if (rgbTex == 0 || rgbTexW != ow || rgbTexH != texH) {
                     int[] id = new int[1];
                     if (rgbTex != 0) GLES20.glDeleteTextures(1, new int[]{rgbTex}, 0);
                     GLES20.glGenTextures(1, id, 0);
                     rgbTex = id[0];
                     GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
-                    GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGB, ow, oh, 0, GLES20.GL_RGB, GLES20.GL_UNSIGNED_BYTE, null);
+                    int tf = eng.nchw ? GLES20.GL_LUMINANCE : GLES20.GL_RGB;
+                    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+                    GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, tf, ow, texH, 0, tf, GLES20.GL_UNSIGNED_BYTE, null);
+                    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4);
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-                    rgbTexW = ow; rgbTexH = oh;
+                    rgbTexW = ow; rgbTexH = texH;
                     rgbUpload = ByteBuffer.allocateDirect(ow * oh * 3);
                 }
                 rgbUpload.clear();
@@ -438,7 +446,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 rgbUpload.flip();
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
                 GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
-                GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, ow, oh, GLES20.GL_RGB, GLES20.GL_UNSIGNED_BYTE, rgbUpload);
+                GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, ow, texH, eng.nchw ? GLES20.GL_LUMINANCE : GLES20.GL_RGB, GLES20.GL_UNSIGNED_BYTE, rgbUpload);
                 GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4);
                 rgbValid = true;
             }
@@ -455,9 +463,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uOutStep"), 1f / surfW, 1f / surfH);
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uAff"), 255f * eng.outQScale(), -eng.outQZp() * eng.outQScale());
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uMode"), 1);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uPlanar"), eng.nchw ? 1 : 0);
             GLES20.glUniform1f(GLES20.glGetUniformLocation(progCubic, "uSharp"), 0f);
             drawQuad();
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uAff"), 0f, 0f);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uPlanar"), 0);
 
             float ms = (System.nanoTime() - t0) / 1e6f;
             neuralEma = neuralEma == 0f ? ms : neuralEma * 0.9f + ms * 0.1f;
