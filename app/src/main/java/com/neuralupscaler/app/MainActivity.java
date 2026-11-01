@@ -139,6 +139,11 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                             t = String.format(Locale.US, "\nModel input %dx%d -> %dx%d\n%.1f ms/frame [write %.1f | NPU %.1f | read %.1f]",
                                     ok.tileW, ok.tileH, ok.tileW * ok.scale, ok.tileH * ok.scale,
                                     ok.benchmarkFullFrameMs(), r.getTWrite(), r.getTRun(), r.getTRead());
+                            if (ok.isTiled(w, h))
+                                t += String.format(Locale.US, "\nTILED: %d native-resolution tiles -> %dx%d output, ~%.0f ms/frame (budget %.0f)",
+                                        ok.tileCount(w, h), w * ok.scale, h * ok.scale, ok.tileCount(w, h) * ok.benchmarkFullFrameMs(), 1000f / Math.max(1f, fps) * 0.85f);
+                            else
+                                t += String.format(Locale.US, "\nSINGLE TILE: frame rescaled to %dx%d first", ok.tileW, ok.tileH);
                         }
                         final String readyMsg = String.format(Locale.US, "Neural ready: %dx, %s", ok.scale, ok.backend) + t;
                         glView.queueEvent(() -> {

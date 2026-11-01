@@ -145,6 +145,39 @@ final class SrEngine implements AutoCloseable {
 
 
     // ---- full-frame NPU mode (model input is a whole frame, e.g. 960x540 / 1280x720 / 1920x1080) ----
+    // ---- frames larger than the model input are cut into overlapping tiles (native-resolution SR) ----
+    static final int TILE_OVERLAP = 16;   // px of overlap between neighbours; the net only needs ~4 px of context
+
+    static int tilesAlong(int total, int tile) {
+        return total <= tile ? 1 : (total - TILE_OVERLAP + tile - TILE_OVERLAP - 1) / (tile - TILE_OVERLAP);
+    }
+
+    /** True when a w x h frame is processed as 2..4 native-resolution tiles instead of one rescaled frame. */
+    boolean isTiled(int w, int h) {
+        if (!isFullFrame() || w < tileW || h < tileH || (w == tileW && h == tileH)) return false;
+        int n = tilesAlong(w, tileW) * tilesAlong(h, tileH);
+        return n > 1 && n <= 4;
+    }
+
+    int tileCount(int w, int h) { return tilesAlong(w, tileW) * tilesAlong(h, tileH); }
+
+    /** Evenly spaced tile origins along one axis (first = 0, last = total - tile). */
+    int[] tileOrigins(int total, int tile) {
+        int n = tilesAlong(total, tile);
+        int[] o = new int[n];
+        for (int i = 0; i < n; i++) o[i] = n == 1 ? 0 : Math.round(i * (float) (total - tile) / (n - 1));
+        return o;
+    }
+
+    /** n+1 boundaries: tile i owns the pixels [b[i], b[i+1]) = split at the middle of each overlap. */
+    int[] coreBounds(int[] origins, int tile, int total) {
+        int n = origins.length;
+        int[] b = new int[n + 1];
+        b[0] = 0; b[n] = total;
+        for (int i = 1; i < n; i++) b[i] = (origins[i] + origins[i - 1] + tile) / 2;
+        return b;
+    }
+
     boolean isFullFrame() { return npu != null && tileW >= 480 && tileH >= 270; }
     NpuRunner npuRunner() { return npu; }
     float inQScale() { return inScale == 0f ? 1f / 255f : inScale; }
@@ -170,6 +203,17 @@ final class SrEngine implements AutoCloseable {
     }
 
     private String fullFrameVerdict(int w, int h, int dispW, int dispH, float fps) {
+        if (isTiled(w, h)) {
+            int n = tileCount(w, h);
+            float interval = 1000f / Math.max(1f, fps);
+            float per = benchmarkFullFrameMs();
+            float est = n * per;
+            float budget = interval * 0.85f;   // tiles run back to back; the GL thread waits for the whole frame
+            if (est > budget)
+                return String.format(Locale.US, "Too slow for real time even tiled: %d tiles x %.1f ms = %.1f ms/frame vs %.0f ms budget at %.0f fps [write %.1f | NPU %.1f | read %.1f ms per tile]. Staying on GSR.",
+                        n, per, est, budget, fps, npu.getTWrite(), npu.getTRun(), npu.getTRead());
+            return null;
+        }
         float va = (float) w / h, ma = (float) tileW / tileH;
         if (Math.abs(va - ma) / ma > 0.03f)
             return String.format(Locale.US, "Video %dx%d doesn't match the model's aspect ratio (%dx%d).", w, h, tileW, tileH);

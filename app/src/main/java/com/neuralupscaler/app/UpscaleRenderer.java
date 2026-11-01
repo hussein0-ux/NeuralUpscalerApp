@@ -43,8 +43,8 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     // Packs an RGB frame into RGBA texels that hold consecutive RGB bytes (width = 3/4 of the frame width),
     // quantised for the model input. glReadPixels of this target is exactly the model's uint8 input tensor.
     // Planar (NCHW) pack: output texel (x, y) holds bytes x*4..x*4+3 of row (y % H) of channel (y / H).
-    private static final String PACK_FRAG_NCHW = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D src;\nuniform vec2 uQ;\nuniform float uFlip;\nout vec4 outColor;\nvoid main() {\n  ivec2 p = ivec2(gl_FragCoord.xy);\n  int H = textureSize(src, 0).y;\n  int ch = p.y / H;\n  int row = p.y - ch * H;\n  vec4 o = vec4(0.0);\n  for (int k = 0; k < 4; k++) {\n    vec3 c = texelFetch(src, ivec2(p.x * 4 + k, row), 0).rgb;\n    float v = ch == 0 ? c.r : (ch == 1 ? c.g : c.b);\n    float q = floor(clamp(v / uQ.x + uQ.y, 0.0, 255.0) + 0.5);\n    if (uFlip > 0.5) q = q >= 128.0 ? q - 128.0 : q + 128.0;\n    o[k] = q / 255.0;\n  }\n  outColor = o;\n}";
-    private static final String PACK_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D src;\nuniform vec2 uQ;\nuniform float uFlip;\nout vec4 outColor;\nvoid main() {\n  ivec2 p = ivec2(gl_FragCoord.xy);\n  vec4 o = vec4(0.0);\n  for (int k = 0; k < 4; k++) {\n    int bi = p.x * 4 + k;\n    int px = bi / 3;\n    int ch = bi - px * 3;\n    vec3 c = texelFetch(src, ivec2(px, p.y), 0).rgb;\n    float v = ch == 0 ? c.r : (ch == 1 ? c.g : c.b);\n    float q = floor(clamp(v / uQ.x + uQ.y, 0.0, 255.0) + 0.5);\n    if (uFlip > 0.5) q = q >= 128.0 ? q - 128.0 : q + 128.0;\n    o[k] = q / 255.0;\n  }\n  outColor = o;\n}";
+    private static final String PACK_FRAG_NCHW = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D src;\nuniform vec2 uQ;\nuniform float uFlip;\nuniform ivec2 uOrg;\nuniform int uTH;\nout vec4 outColor;\nvoid main() {\n  ivec2 p = ivec2(gl_FragCoord.xy);\n  int H = uTH;\n  int ch = p.y / H;\n  int row = p.y - ch * H;\n  vec4 o = vec4(0.0);\n  for (int k = 0; k < 4; k++) {\n    vec3 c = texelFetch(src, ivec2(p.x * 4 + k, row) + uOrg, 0).rgb;\n    float v = ch == 0 ? c.r : (ch == 1 ? c.g : c.b);\n    float q = floor(clamp(v / uQ.x + uQ.y, 0.0, 255.0) + 0.5);\n    if (uFlip > 0.5) q = q >= 128.0 ? q - 128.0 : q + 128.0;\n    o[k] = q / 255.0;\n  }\n  outColor = o;\n}";
+    private static final String PACK_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D src;\nuniform vec2 uQ;\nuniform float uFlip;\nuniform ivec2 uOrg;\nuniform int uTH;\nout vec4 outColor;\nvoid main() {\n  ivec2 p = ivec2(gl_FragCoord.xy);\n  vec4 o = vec4(0.0);\n  for (int k = 0; k < 4; k++) {\n    int bi = p.x * 4 + k;\n    int px = bi / 3;\n    int ch = bi - px * 3;\n    vec3 c = texelFetch(src, ivec2(px, p.y) + uOrg, 0).rgb;\n    float v = ch == 0 ? c.r : (ch == 1 ? c.g : c.b);\n    float q = floor(clamp(v / uQ.x + uQ.y, 0.0, 255.0) + 0.5);\n    if (uFlip > 0.5) q = q >= 128.0 ? q - 128.0 : q + 128.0;\n    o[k] = q / 255.0;\n  }\n  outColor = o;\n}";
 
     private static final float[] QUAD = {
             -1f, -1f, 0f, 1f,
@@ -116,7 +116,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (pipe != null) { pipe.close(); pipe = null; }
         this.neuralEngine = eng;
         if (eng != null && eng.isFullFrame()) pipe = new NpuFramePipe(eng.npuRunner(), eng.tileW * eng.tileH * 3);
-        rgbValid = false; missStreak = 0;
+        int[] dead = {rgbTex, mdlTex, packTex};
+        for (int t : dead) if (t != 0) GLES20.glDeleteTextures(1, new int[]{t}, 0);
+        int[] deadFbo = {mdlFbo, packFbo};
+        for (int f : deadFbo) if (f != 0) GLES20.glDeleteFramebuffers(1, new int[]{f}, 0);
+        rgbValid = false; missStreak = 0; mdlW = 0; mdlH = 0; mdlFbo = 0; mdlTex = 0; packFbo = 0; packTex = 0; rgbTex = 0; rgbTexW = 0; rgbTexH = 0;
         this.neuralBudgetMs = budgetMs;
         this.neuralReady = eng != null;
         this.neuralEma = 0f; this.neuralSlowCount = 0; this.neuralDemotion = null;
@@ -238,7 +242,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         int m = mode;
         
         if (m == MODE_NEURAL) {
-            if (neuralEngine != null && neuralReady && (neuralEngine.isFullFrame() ? drawNeuralFull(newFrame) : drawNeural())) return;
+            if (neuralEngine != null && neuralReady && (neuralEngine.isFullFrame() ? (neuralEngine.isTiled(fboW, fboH) ? drawNeuralTiled(newFrame) : drawNeuralFull(newFrame)) : drawNeural())) return;
             m = progGsr != 0 ? MODE_GSR : MODE_BICUBIC; // never stall: fall back to GSR
         }
 
@@ -400,6 +404,8 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 GLES20.glUniform1i(GLES20.glGetUniformLocation(progPack, "src"), 0);
                 GLES20.glUniform2f(GLES20.glGetUniformLocation(progPack, "uQ"), eng.inQScale(), (float) eng.inQZp());
                 GLES20.glUniform1f(GLES20.glGetUniformLocation(progPack, "uFlip"), eng.signed ? 1f : 0f);
+                GLES20.glUniform2i(GLES20.glGetUniformLocation(progPack, "uOrg"), 0, 0);
+                GLES20.glUniform1i(GLES20.glGetUniformLocation(progPack, "uTH"), mh);
                 drawQuad();
                 // 3) one bulk read = the model's input tensor
                 packBuf.clear();
@@ -469,7 +475,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uMode"), 1);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uPlanar"), eng.nchw ? 1 : 0);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uSigned"), eng.signed ? 1 : 0);
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uFlipY"), 1); // NPU result is stored bottom-row-first (GL readback order)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uFlipY"), (fboW != mw || fboH != mh) ? 1 : 0); // rescaling goes through the quad, which flips v; an exact-size frame does not
             GLES20.glUniform1f(GLES20.glGetUniformLocation(progCubic, "uSharp"), 0f);
             drawQuad();
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uAff"), 0f, 0f);
@@ -484,6 +490,162 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         } catch (Throwable t) {
             Log.e(TAG, "Full-frame NPU draw failed", t);
             demote("NPU path failed: " + t.getClass().getSimpleName() + ". Switched to GSR.");
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            return false;
+        }
+    }
+
+
+    // ---------------------------------------------------------------------------------------------------
+    // Tiled full-frame NPU path: the frame is larger than the model input, so it is cut into 2..4 overlapping
+    // native-resolution tiles. Each tile is packed on the GPU straight from the decoded frame (no rescale), run on
+    // the NPU, and its core region is written into one big output texture. Packing tile k+1 overlaps NPU work on
+    // tile k. Returns false to fall back to GSR for this frame.
+    // ---------------------------------------------------------------------------------------------------
+    private void packTile(SrEngine eng, int x0, int y0, int packW, int packH) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, packFbo);
+        GLES20.glViewport(0, 0, packW, packH);
+        GLES20.glUseProgram(progPack);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTex);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progPack, "src"), 0);
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(progPack, "uQ"), eng.inQScale(), (float) eng.inQZp());
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progPack, "uFlip"), eng.signed ? 1f : 0f);
+        GLES20.glUniform2i(GLES20.glGetUniformLocation(progPack, "uOrg"), x0, y0);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progPack, "uTH"), eng.tileH);
+        drawQuad();
+        packBuf.clear();
+        GLES20.glReadPixels(0, 0, packW, packH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, packBuf);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        GLES20.glViewport(0, 0, surfW, surfH);
+    }
+
+    /** Writes the core of one tile's NPU output into the big output texture. */
+    private void uploadTile(SrEngine eng, byte[] res, int tx, int ty, int[] xs, int[] ys, int[] bx, int[] by, int oh) {
+        final int sc = eng.scale, tileOW = eng.tileW * sc, tileOH = eng.tileH * sc;
+        final int skipX = (bx[tx] - xs[tx]) * sc, skipY = (by[ty] - ys[ty]) * sc;
+        final int cw = (bx[tx + 1] - bx[tx]) * sc, ch = (by[ty + 1] - by[ty]) * sc;
+        final int dstX = bx[tx] * sc, dstY = by[ty] * sc;
+        rgbUpload.clear();
+        rgbUpload.put(res);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, tileOW);
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_SKIP_PIXELS, skipX);
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_SKIP_ROWS, skipY);
+        if (eng.nchw) {
+            final int plane = tileOW * tileOH;
+            for (int c = 0; c < 3; c++) {
+                rgbUpload.position(c * plane);
+                GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, dstX, c * oh + dstY, cw, ch, upFmt(eng), upType(eng), rgbUpload);
+            }
+        } else {
+            rgbUpload.position(0);
+            GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, dstX, dstY, cw, ch, upFmt(eng), upType(eng), rgbUpload);
+        }
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0);
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_SKIP_PIXELS, 0);
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_SKIP_ROWS, 0);
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4);
+    }
+
+    private boolean drawNeuralTiled(boolean newFrame) {
+        try {
+            final SrEngine eng = neuralEngine;
+            final int tw = eng.tileW, th = eng.tileH, sc = eng.scale;
+            final int W = fboW, H = fboH, ow = W * sc, oh = H * sc;
+            if (pipe == null) return false;
+            if (pipe.error() != null) { demote("NPU failed: " + pipe.error().getClass().getSimpleName() + ". Switched to GSR."); return false; }
+            final long t0 = System.nanoTime();
+            final int[] xs = eng.tileOrigins(W, tw), ys = eng.tileOrigins(H, th);
+            final int[] bx = eng.coreBounds(xs, tw, W), by = eng.coreBounds(ys, th, H);
+            final int nx = xs.length, ny = ys.length, n = nx * ny;
+            final int packW = eng.nchw ? tw / 4 : tw * 3 / 4, packH = eng.nchw ? th * 3 : th;
+            final int texH = eng.nchw ? oh * 3 : oh;
+            final int tileOutBytes = tw * sc * th * sc * 3;
+
+            if (newFrame) {
+                if (progPack == 0) progPack = build("#version 300 es\n" + UP_VERT_BODY, eng.nchw ? PACK_FRAG_NCHW : PACK_FRAG);
+                if (packFbo == 0 || mdlW != tw || mdlH != th) {
+                    int[] b = makeFbo(packW, packH); packFbo = b[0]; packTex = b[1];
+                    mdlW = tw; mdlH = th;
+                    packBuf = ByteBuffer.allocateDirect(tw * 3 * th);
+                }
+                if (rgbTex == 0 || rgbTexW != ow || rgbTexH != texH) {
+                    int[] id = new int[1];
+                    if (rgbTex != 0) GLES20.glDeleteTextures(1, new int[]{rgbTex}, 0);
+                    GLES20.glGenTextures(1, id, 0);
+                    rgbTex = id[0];
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
+                    int ifmt = eng.signed ? (eng.nchw ? GLES30.GL_R8_SNORM : GLES30.GL_RGB8_SNORM) : (eng.nchw ? GLES20.GL_LUMINANCE : GLES20.GL_RGB);
+                    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+                    GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, ifmt, ow, texH, 0, upFmt(eng), upType(eng), null);
+                    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                    rgbTexW = ow; rgbTexH = texH;
+                }
+                if (rgbUpload == null || rgbUpload.capacity() != tileOutBytes) rgbUpload = ByteBuffer.allocateDirect(tileOutBytes);
+
+                // tiles run back to back; allow up to ~95% of the frame interval (neuralBudgetMs is 70% of it)
+                final long deadline = t0 + (long) (neuralBudgetMs * 1.35f * 1e6f);
+                final long seq0 = frameSeq + 1;
+                frameSeq += n;
+                boolean fail = false;
+                packTile(eng, xs[0], ys[0], packW, packH);
+                if (!pipe.submit(packBuf, seq0)) fail = true;
+                for (int k = 0; k < n && !fail; k++) {
+                    final int tx = k % nx, ty = k / nx;
+                    if (k + 1 < n) packTile(eng, xs[(k + 1) % nx], ys[(k + 1) / nx], packW, packH); // overlaps NPU work on tile k
+                    long left = (deadline - System.nanoTime()) / 1_000_000L;
+                    byte[] res = pipe.await(seq0 + k, Math.max(2L, left));
+                    if (res == null) { fail = true; break; }
+                    if (res.length != tileOutBytes)
+                        throw new IllegalStateException("Unexpected tile output size " + res.length + " vs " + tileOutBytes);
+                    uploadTile(eng, res, tx, ty, xs, ys, bx, by, oh);
+                    if (k + 1 < n && !pipe.submit(packBuf, seq0 + k + 1)) fail = true;
+                }
+                if (fail) {
+                    rgbValid = false;
+                    if (++missStreak >= 12)
+                        demote(String.format(java.util.Locale.US, "NPU missed %d frames in a row (%.1f ms last tile, %d tiles). Switched to GSR.", missStreak, pipe.npuMs(), n));
+                    return false;
+                }
+                missStreak = 0;
+                rgbValid = true;
+            }
+            if (!rgbValid || rgbTex == 0) return false;
+
+            // draw the assembled NPU frame (bicubic + the model's output dequantisation). Native-size tiles never went
+            // through the v-flipping quad, so no flip here.
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            GLES20.glViewport(0, 0, surfW, surfH);
+            GLES20.glUseProgram(progCubic);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "ps0"), 0);
+            GLES20.glUniform4f(GLES20.glGetUniformLocation(progCubic, "ViewportInfo"), 1f / ow, 1f / oh, ow, oh);
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uOutStep"), 1f / surfW, 1f / surfH);
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uAff"), 255f * eng.outQScale(), -eng.outQZp() * eng.outQScale());
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uMode"), 1);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uPlanar"), eng.nchw ? 1 : 0);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uSigned"), eng.signed ? 1 : 0);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uFlipY"), 0);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(progCubic, "uSharp"), 0f);
+            drawQuad();
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uAff"), 0f, 0f);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uPlanar"), 0);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uSigned"), 0);
+
+            float ms = (System.nanoTime() - t0) / 1e6f;
+            neuralEma = neuralEma == 0f ? ms : neuralEma * 0.9f + ms * 0.1f;
+            neuralMs = neuralEma;
+            return true;
+        } catch (Throwable t) {
+            Log.e(TAG, "Tiled NPU draw failed", t);
+            demote("NPU tiled path failed: " + t.getClass().getSimpleName() + ". Switched to GSR.");
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
             return false;
         }
