@@ -96,9 +96,17 @@ final class SrEngine implements AutoCloseable {
         else if (nchwIn && nchwOut) nchw = true;
         else throw new IllegalArgumentException("Expected RGB tensors (NHWC or NCHW), got "
                 + Arrays.toString(is) + " -> " + Arrays.toString(os));
-        if (ti.dataType() != DataType.UINT8 || to.dataType() != DataType.UINT8)
-            throw new IllegalArgumentException("Model must be uint8 (w8a8) in/out, got "
+        boolean u8 = ti.dataType() == DataType.UINT8 && to.dataType() == DataType.UINT8;
+        boolean s8 = ti.dataType() == DataType.INT8 && to.dataType() == DataType.INT8;
+        if (!u8 && !s8)
+            throw new IllegalArgumentException("Model must be uint8 or int8 (w8a8) in/out, got "
                     + ti.dataType() + " -> " + to.dataType());
+        // int8 is handled by shifting everything by +128 so the rest of the pipeline stays "unsigned":
+        // zero-points get +128 here, and NpuRunner flips the sign bit of every byte at the NPU boundary.
+        final int zpShift = s8 ? 128 : 0;
+        if (s8 && npu == null)
+            throw new IllegalArgumentException("int8 models need the NPU path (CPU fallback: " + backend + ").");
+        if (npu != null) npu.setSigned(s8);
         tileH = nchw ? is[2] : is[1];
         tileW = nchw ? is[3] : is[2];
         int oH = nchw ? os[2] : os[1], oW = nchw ? os[3] : os[2];
@@ -110,9 +118,9 @@ final class SrEngine implements AutoCloseable {
                     + " (NPU " + (npu != null ? "ok" : "unavailable: " + backend) + ", input " + tileW + "x" + tileH + ").");
 
         inScale = ti.quantizationParams().getScale();
-        inZp = ti.quantizationParams().getZeroPoint();
+        inZp = ti.quantizationParams().getZeroPoint() + zpShift;
         float osc = to.quantizationParams().getScale();
-        int oz = to.quantizationParams().getZeroPoint();
+        int oz = to.quantizationParams().getZeroPoint() + zpShift;
         outQScale = osc; outQZp = oz;
         for (int q = 0; q < 256; q++) {
             int v = Math.round((q - oz) * osc * 255f);
