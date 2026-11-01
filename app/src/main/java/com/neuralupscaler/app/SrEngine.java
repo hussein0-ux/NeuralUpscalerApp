@@ -177,8 +177,8 @@ final class SrEngine implements AutoCloseable {
         float est = benchmarkFullFrameMs();
         float budget = interval * 0.6f;   // leave room for GPU passes and the output upload
         if (est > budget)
-            return String.format(Locale.US, "Too slow for real time: %.1f ms/frame on the NPU vs %.0f ms budget at %.0f fps. Staying on GSR.",
-                    est, budget, fps);
+            return String.format(Locale.US, "Too slow for real time: %.1f ms/frame vs %.0f ms budget at %.0f fps [write %.1f | NPU %.1f | read %.1f | sign-flip %.1f ms]. Staying on GSR.",
+                    est, budget, fps, npu.getTWrite(), npu.getTRun(), npu.getTRead(), npu.getTFlip());
         return null;
     }
 
