@@ -118,7 +118,17 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                         final String verdict = engine.realtimeVerdict(w, h, dw, dh, fps);
                         if (verdict != null) {
                             engine.close();
-                            runOnUiThread(() -> Toast.makeText(this, verdict, Toast.LENGTH_LONG).show());
+                            runOnUiThread(() -> {
+                                android.widget.TextView tv = new android.widget.TextView(this);
+                                tv.setText(verdict);
+                                tv.setTextIsSelectable(true);
+                                tv.setPadding(48, 32, 48, 0);
+                                new android.app.AlertDialog.Builder(this)
+                                        .setTitle("Model not used")
+                                        .setView(tv)
+                                        .setPositiveButton("OK", null)
+                                        .show();
+                            });
                             return;
                         }
                         final SrEngine ok = engine;
