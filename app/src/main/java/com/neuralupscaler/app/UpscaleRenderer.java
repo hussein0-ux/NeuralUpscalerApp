@@ -38,7 +38,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private static final String OES_VERT = "attribute vec2 aPos;\nattribute vec2 aUv;\nuniform mat4 uTexMat;\nvarying vec2 vUv;\nvoid main() {\n  gl_Position = vec4(aPos, 0.0, 1.0);\n  vUv = (uTexMat * vec4(aUv, 0.0, 1.0)).xy;\n}";
     private static final String OES_FRAG = "#extension GL_OES_EGL_image_external : require\nprecision mediump float;\nvarying vec2 vUv;\nuniform samplerExternalOES uTex;\nvoid main() { gl_FragColor = texture2D(uTex, vUv); }";
     private static final String UP_VERT_BODY = "layout(location = 0) in vec2 aPos;\nlayout(location = 1) in vec2 aUv;\nout highp vec4 in_TEXCOORD0;\nvoid main() {\n  gl_Position = vec4(aPos, 0.0, 1.0);\n  in_TEXCOORD0 = vec4(aUv, 0.0, 0.0);\n}";
-    private static final String CUBIC_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D ps0;\nuniform vec4 ViewportInfo;\nuniform vec2 uOutStep;\nuniform int uMode;\nuniform float uSharp;\nuniform vec2 uAff;\nuniform int uPlanar;\nuniform int uSigned;\nuniform int uFlipY;\nout vec4 outColor;\nvec3 fetch(vec2 p) { vec3 v; if (uPlanar != 0) { float ih = ViewportInfo.y; float y = clamp(p.y, 0.5 * ih, 1.0 - 0.5 * ih); v = vec3(textureLod(ps0, vec2(p.x, y / 3.0), 0.0).r, textureLod(ps0, vec2(p.x, (y + 1.0) / 3.0), 0.0).r, textureLod(ps0, vec2(p.x, (y + 2.0) / 3.0), 0.0).r); } else { v = textureLod(ps0, p, 0.0).rgb; } if (uSigned != 0) v = (v * 127.0 + 128.0) / 255.0; if (uAff.x != 0.0) v = v * uAff.x + uAff.y; return v; }\nvec3 bicubic(vec2 uv) {\n  vec2 texSize = ViewportInfo.zw;\n  vec2 pos = uv * texSize;\n  vec2 center = floor(pos - 0.5) + 0.5;\n  vec2 f = pos - center;\n  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n  vec2 w3 = f * f * (-0.5 + 0.5 * f);\n  vec2 w12 = w1 + w2;\n  vec2 off = w2 / w12;\n  vec2 t0 = (center - 1.0) / texSize;\n  vec2 t3 = (center + 2.0) / texSize;\n  vec2 t12 = (center + off) / texSize;\n  vec3 r = vec3(0.0);\n  r += fetch(vec2(t0.x, t0.y)) * (w0.x * w0.y);\n  r += fetch(vec2(t12.x, t0.y)) * (w12.x * w0.y);\n  r += fetch(vec2(t3.x, t0.y)) * (w3.x * w0.y);\n  r += fetch(vec2(t0.x, t12.y)) * (w0.x * w12.y);\n  r += fetch(vec2(t12.x, t12.y)) * (w12.x * w12.y);\n  r += fetch(vec2(t3.x, t12.y)) * (w3.x * w12.y);\n  r += fetch(vec2(t0.x, t3.y)) * (w0.x * w3.y);\n  r += fetch(vec2(t12.x, t3.y)) * (w12.x * w3.y);\n  r += fetch(vec2(t3.x, t3.y)) * (w3.x * w3.y);\n  return clamp(r, 0.0, 1.0);\n}\nvoid main() {\n  vec2 uv = in_TEXCOORD0.xy;\n  if (uFlipY != 0) uv.y = 1.0 - uv.y;\n  if (uMode == 0) { outColor = vec4(fetch(uv), 1.0); return; }\n  vec3 c = bicubic(uv);\n  if (uSharp > 0.001) {\n    vec3 a = fetch(uv - vec2(uOutStep.x, 0.0));\n    vec3 b = fetch(uv + vec2(uOutStep.x, 0.0));\n    vec3 d = fetch(uv - vec2(0.0, uOutStep.y));\n    vec3 e = fetch(uv + vec2(0.0, uOutStep.y));\n    vec3 avg = (a + b + d + e) * 0.25;\n    vec3 mn = min(min(a, b), min(d, e));\n    vec3 mx = max(max(a, b), max(d, e));\n    vec3 s = c + uSharp * (c - avg);\n    s = clamp(s, min(mn, c) - 0.06, max(mx, c) + 0.06);\n    c = clamp(s, 0.0, 1.0);\n  }\n  outColor = vec4(c, 1.0);\n}";
+    private static final String CUBIC_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D ps0;\nuniform vec4 ViewportInfo;\nuniform vec2 uOutStep;\nuniform int uMode;\nuniform float uSharp;\nuniform float uLook;\nuniform vec2 uAff;\nuniform int uPlanar;\nuniform int uSigned;\nuniform int uFlipY;\nout vec4 outColor;\nvec3 fetch(vec2 p) { vec3 v; if (uPlanar != 0) { float ih = ViewportInfo.y; float y = clamp(p.y, 0.5 * ih, 1.0 - 0.5 * ih); v = vec3(textureLod(ps0, vec2(p.x, y / 3.0), 0.0).r, textureLod(ps0, vec2(p.x, (y + 1.0) / 3.0), 0.0).r, textureLod(ps0, vec2(p.x, (y + 2.0) / 3.0), 0.0).r); } else { v = textureLod(ps0, p, 0.0).rgb; } if (uSigned != 0) v = (v * 127.0 + 128.0) / 255.0; if (uAff.x != 0.0) v = v * uAff.x + uAff.y; return v; }\nvec3 bicubic(vec2 uv) {\n  vec2 texSize = ViewportInfo.zw;\n  vec2 pos = uv * texSize;\n  vec2 center = floor(pos - 0.5) + 0.5;\n  vec2 f = pos - center;\n  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n  vec2 w3 = f * f * (-0.5 + 0.5 * f);\n  vec2 w12 = w1 + w2;\n  vec2 off = w2 / w12;\n  vec2 t0 = (center - 1.0) / texSize;\n  vec2 t3 = (center + 2.0) / texSize;\n  vec2 t12 = (center + off) / texSize;\n  vec3 r = vec3(0.0);\n  r += fetch(vec2(t0.x, t0.y)) * (w0.x * w0.y);\n  r += fetch(vec2(t12.x, t0.y)) * (w12.x * w0.y);\n  r += fetch(vec2(t3.x, t0.y)) * (w3.x * w0.y);\n  r += fetch(vec2(t0.x, t12.y)) * (w0.x * w12.y);\n  r += fetch(vec2(t12.x, t12.y)) * (w12.x * w12.y);\n  r += fetch(vec2(t3.x, t12.y)) * (w3.x * w12.y);\n  r += fetch(vec2(t0.x, t3.y)) * (w0.x * w3.y);\n  r += fetch(vec2(t12.x, t3.y)) * (w12.x * w3.y);\n  r += fetch(vec2(t3.x, t3.y)) * (w3.x * w3.y);\n  return clamp(r, 0.0, 1.0);\n}\nvec3 gradeLook(vec3 c, vec3 blur, float k) {\n  c = c + clamp((c - blur) * (0.55 * k), -0.12, 0.12);\n  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n  float lt = mix(l, l * l * (3.0 - 2.0 * l), 0.45 * k);\n  lt = pow(max(lt, 0.0), 1.0 + 0.12 * k);\n  c *= min(lt / max(l, 0.02), 1.6);\n  float l2 = dot(c, vec3(0.2126, 0.7152, 0.0722));\n  c = mix(vec3(l2), c, 1.0 + 0.18 * k);\n  return clamp(c, 0.0, 1.0);\n}\nvec3 applyLook(vec2 uv, vec3 c) {\n  if (uLook < 0.001) return c;\n  vec2 o = uOutStep * 3.0;\n  vec3 blur = (fetch(uv + vec2(o.x, 0.0)) + fetch(uv - vec2(o.x, 0.0)) + fetch(uv + vec2(0.0, o.y)) + fetch(uv - vec2(0.0, o.y))) * 0.25;\n  return gradeLook(c, blur, uLook);\n}\nvoid main() {\n  vec2 uv = in_TEXCOORD0.xy;\n  if (uFlipY != 0) uv.y = 1.0 - uv.y;\n  if (uMode == 0) { outColor = vec4(applyLook(uv, fetch(uv)), 1.0); return; }\n  vec3 c = bicubic(uv);\n  if (uSharp > 0.001) {\n    vec3 a = fetch(uv - vec2(uOutStep.x, 0.0));\n    vec3 b = fetch(uv + vec2(uOutStep.x, 0.0));\n    vec3 d = fetch(uv - vec2(0.0, uOutStep.y));\n    vec3 e = fetch(uv + vec2(0.0, uOutStep.y));\n    vec3 avg = (a + b + d + e) * 0.25;\n    vec3 mn = min(min(a, b), min(d, e));\n    vec3 mx = max(max(a, b), max(d, e));\n    vec3 s = c + uSharp * (c - avg);\n    s = clamp(s, min(mn, c) - 0.06, max(mx, c) + 0.06);\n    c = clamp(s, 0.0, 1.0);\n  }\n  outColor = vec4(applyLook(uv, c), 1.0);\n}";
 
     // Packs an RGB frame into RGBA texels that hold consecutive RGB bytes (width = 3/4 of the frame width),
     // quantised for the model input. glReadPixels of this target is exactly the model's uint8 input tensor.
@@ -71,6 +71,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     private volatile int mode = MODE_GSR;
     private volatile float sharp = 0.8f;
+    private volatile float look = 0f;   // 0 = off; 0..1 strength of the final-frame tone/contrast/colour grade
     private volatile int srcW, srcH;
     private volatile int outW, outH;
     private volatile float fps;
@@ -106,6 +107,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     public void setMode(int m) { mode = m; view.requestRender(); }
     public void setSharpness(float s) { sharp = Math.max(0f, Math.min(1f, s)); view.requestRender(); }
+    public void setLook(float v) { look = Math.max(0f, Math.min(1f, v)); view.requestRender(); }
     public void setSourceSize(int w, int h) { srcW = w; srcH = h; view.requestRender(); }
     public int getOutW() { return outW; }
     public int getOutH() { return outH; }
@@ -262,9 +264,18 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uMode"), m == MODE_BILINEAR ? 0 : 1);
             GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uSharp"), m == MODE_BILINEAR ? 0f : sharp * 0.8f);
         }
-        drawQuad();
+        drawFinal(prog);
     }
 
+
+    /** Draws the final on-screen quad with the "Look" grade enabled, then switches it off again so that intermediate
+     *  passes through the same program (rescaling into the model input) are never graded. */
+    private void drawFinal(int prog) {
+        int loc = GLES20.glGetUniformLocation(prog, "uLook");
+        if (loc >= 0) GLES20.glUniform1f(loc, look);
+        drawQuad();
+        if (loc >= 0) GLES20.glUniform1f(loc, 0f);
+    }
 
     /** Neural draw. Returns false (and demotes) if it fails or can't hold real-time. */
     private boolean drawNeural() {
@@ -315,7 +326,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uOutStep"), 1f / surfW, 1f / surfH);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uMode"), 0);
             GLES20.glUniform1f(GLES20.glGetUniformLocation(progCubic, "uSharp"), 0f);
-            drawQuad();
+            drawFinal(progCubic);
 
             // Governor-lite: if neural can't hold the frame budget, drop to GSR automatically.
             float ms = (System.nanoTime() - t0) / 1e6f;
@@ -477,7 +488,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uSigned"), eng.signed ? 1 : 0);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uFlipY"), (fboW != mw || fboH != mh) ? 1 : 0); // rescaling goes through the quad, which flips v; an exact-size frame does not
             GLES20.glUniform1f(GLES20.glGetUniformLocation(progCubic, "uSharp"), 0f);
-            drawQuad();
+            drawFinal(progCubic);
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uAff"), 0f, 0f);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uPlanar"), 0);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uSigned"), 0);
@@ -634,7 +645,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uSigned"), eng.signed ? 1 : 0);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uFlipY"), 0);
             GLES20.glUniform1f(GLES20.glGetUniformLocation(progCubic, "uSharp"), 0f);
-            drawQuad();
+            drawFinal(progCubic);
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uAff"), 0f, 0f);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uPlanar"), 0);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uSigned"), 0);

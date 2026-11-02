@@ -82,9 +82,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private FrameLayout playerFrame, videoBox, controls;
     private ScrollView settingsScroll;
     private View emptyState;
-    private TextView subtitleText, seekHint, titleText, posText, durText, pipelineInfo, sharpLabel;
+    private TextView subtitleText, seekHint, titleText, posText, durText, pipelineInfo, sharpLabel, lookLabel;
     private CircularProgressIndicator spinner;
-    private Slider seekSlider, sharpSlider;
+    private Slider seekSlider, sharpSlider, lookSlider;
     private MaterialButton playPauseBtn, settingsBtn, speedBtn, aspectBtn, ccBtn, fsBtn, audioBtn, subsBtn;
     private MaterialButtonToggleGroup algoGroup;
     private MaterialButton algoGsrBtn;
@@ -92,7 +92,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private final List<Integer> resIds = new ArrayList<>(), speedIds = new ArrayList<>();
 
     // state
-    private int modeIndex = UpscaleRenderer.MODE_GSR, resIndex = 0, sharpPct = 80, aspectMode = 0, speedIndex = 2;
+    private int modeIndex = UpscaleRenderer.MODE_GSR, resIndex = 0, sharpPct = 80, lookPct = 0, aspectMode = 0, speedIndex = 2;
     private boolean fullscreen, scrubbing, syncing, gsrSupported, glInfoShown, sheetShowing, hasMedia;
     private int srcW, srcH;
     private float srcPar = 1f;
@@ -295,6 +295,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         spinner = findViewById(R.id.spinner);
         seekSlider = findViewById(R.id.seekSlider);
         sharpSlider = findViewById(R.id.sharpSlider);
+        lookLabel = findViewById(R.id.lookLabel);
+        lookSlider = findViewById(R.id.lookSlider);
         playPauseBtn = findViewById(R.id.playPauseBtn);
         settingsBtn = findViewById(R.id.settingsBtn);
         speedBtn = findViewById(R.id.speedBtn);
@@ -505,6 +507,13 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             renderer.setSharpness(sharpPct / 100f);
         });
 
+        lookSlider.addOnChangeListener((s, value, fromUser) -> {
+            lookPct = Math.round(value);
+            lookLabel.setText(lookPct + "%");
+            renderer.setLook(lookPct / 100f);
+            if (fromUser) saveSettings();
+        });
+
         for (int i = 0; i < SPEEDS.length; i++) {
             Chip chip = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, speedGroup, false);
             chip.setText(speedLabel(SPEEDS[i]));
@@ -539,6 +548,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         speedGroup.check(speedIds.get(speedIndex));
         sharpSlider.setValue(sharpPct);
         sharpLabel.setText(sharpPct + "%");
+        lookSlider.setValue(lookPct);
+        lookLabel.setText(lookPct + "%");
         algoGsrBtn.setEnabled(true);
         algoGsrBtn.setAlpha(gsrSupported || !glInfoShown ? 1f : 0.45f);
         syncing = false;
@@ -547,6 +558,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private void applySettingsToRenderer() {
         renderer.setMode(modeIndex);
         renderer.setSharpness(sharpPct / 100f);
+        renderer.setLook(lookPct / 100f);
     }
 
     private void loadSettings() {
@@ -554,6 +566,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         if (modeIndex == UpscaleRenderer.MODE_NEURAL) modeIndex = UpscaleRenderer.MODE_GSR; // Reset on load since we don't save the Uri
         resIndex = Math.max(0, Math.min(RES_H.length - 1, prefs.getInt("res", 0)));
         sharpPct = prefs.getInt("sharp", 80);
+        lookPct = Math.max(0, Math.min(100, prefs.getInt("look", 0)));
         aspectMode = Math.max(0, Math.min(2, prefs.getInt("aspect", 0)));
         speedIndex = Math.max(0, Math.min(SPEEDS.length - 1, prefs.getInt("speed", 2)));
     }
@@ -563,6 +576,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .putInt("mode", modeIndex)
                 .putInt("res", resIndex)
                 .putInt("sharp", sharpPct)
+                .putInt("look", lookPct)
                 .putInt("aspect", aspectMode)
                 .putInt("speed", speedIndex)
                 .apply();
