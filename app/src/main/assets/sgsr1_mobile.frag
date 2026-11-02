@@ -28,6 +28,7 @@ precision highp int;
 #define EdgeThreshold 8.0/255.0
 
 uniform float uEdgeSharpness;
+uniform float uLook;   // 0 = off; 0..1 final-frame tone/contrast/colour grade
 
 // #define UseUniformBlock
 
@@ -61,6 +62,17 @@ vec2 weightY(float dx, float dy,float c, float std)
 	float x = ((dx*dx)+(dy* dy))* 0.55 + clamp(abs(c)*std, 0.0, 1.0);
 	float w = fastLanczos2(x);
 	return vec2(w, w * c);	
+}
+
+vec3 gradeLook(vec3 c, float k)
+{
+	float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+	float lt = mix(l, l * l * (3.0 - 2.0 * l), 0.45 * k);
+	lt = pow(max(lt, 0.0), 1.0 + 0.12 * k);
+	c *= min(lt / max(l, 0.02), 1.6);
+	float l2 = dot(c, vec3(0.2126, 0.7152, 0.0722));
+	c = mix(vec3(l2), c, 1.0 + 0.18 * k);
+	return clamp(c, 0.0, 1.0);
 }
 
 void main()
@@ -139,6 +151,7 @@ void main()
 		}
 	}
 
+	if (uLook > 0.001) color.xyz = gradeLook(color.xyz, uLook);
 	color.w = 1.0;  //assume alpha channel is not used
 	out_Target0.xyzw = color;
 }
