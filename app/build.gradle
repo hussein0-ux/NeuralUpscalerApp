@@ -32,6 +32,7 @@ dependencies {
     implementation 'com.google.ai.edge.litert:litert:2.3.0'      // Interpreter + CompiledModel
     implementation 'com.google.ai.edge.litert:litert-gpu:2.3.0'  // GPU accelerator (also the NPU fallback)
     implementation 'com.google.ai.edge.litert:litert-npu-runtime-qualcomm:2.3.0' // Qualcomm NPU dispatch + compiler plugin
+    implementation 'org.opencv:opencv:4.9.0'                       // DIS optical flow for frame interpolation
     implementation 'androidx.media3:media3-exoplayer:1.4.1'
     implementation 'androidx.media3:media3-exoplayer-hls:1.4.1'
     implementation 'androidx.media3:media3-common:1.4.1'
