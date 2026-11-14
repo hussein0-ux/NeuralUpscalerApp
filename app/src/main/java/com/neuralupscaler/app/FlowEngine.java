@@ -6,11 +6,14 @@ import org.opencv.android.OpenCVLoader;
 import org.opencv.core.Core;
 import org.opencv.core.CvType;
 import org.opencv.core.Mat;
+import org.opencv.core.MatOfInt;
 import org.opencv.video.DISOpticalFlow;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -40,7 +43,10 @@ final class FlowEngine {
     final int w, h;
     private final DISOpticalFlow disF, disB;
     private final Mat matA, matB, flowF, flowB;
-    private final float[] fbuf, bbuf;
+    private final Mat both = new Mat();
+    private final MatOfInt fromTo = new MatOfInt(0, 0, 1, 1, 2, 2, 3, 3);
+    private final float[] packed;
+    volatile float msDis, msPack;
     private final FloatBuffer[] out = new FloatBuffer[3];
     private int outIdx;
     private final ExecutorService pool = Executors.newFixedThreadPool(2);
@@ -64,7 +70,7 @@ final class FlowEngine {
 
     private FlowEngine(int w, int h, boolean fast) {
         this.w = w; this.h = h;
-        Core.setNumThreads(4);
+        Core.setNumThreads(2);
         int preset = fast ? DISOpticalFlow.PRESET_FAST : DISOpticalFlow.PRESET_ULTRAFAST;
         disF = DISOpticalFlow.create(preset);
         disB = DISOpticalFlow.create(preset);
@@ -72,8 +78,7 @@ final class FlowEngine {
         matB = new Mat(h, w, CvType.CV_8UC1);
         flowF = new Mat();
         flowB = new Mat();
-        fbuf = new float[w * h * 2];
-        bbuf = new float[w * h * 2];
+        packed = new float[w * h * 4];
         for (int i = 0; i < out.length; i++)
             out[i] = ByteBuffer.allocateDirect(w * h * 16).order(ByteOrder.nativeOrder()).asFloatBuffer();
         worker = new Thread(this::loop, "flow-worker");
@@ -129,20 +134,25 @@ final class FlowEngine {
         for (int i = 0; i < j.a.length; i += 7) { sum += Math.abs((j.a[i] & 0xff) - (j.b[i] & 0xff)); n++; }
         if (n > 0 && sum / (float) n > 30f) return new Result(j.seq, true, null, 0f);
 
+        long t0 = System.nanoTime();
         matA.put(0, 0, j.a);
         matB.put(0, 0, j.b);
-        Future<?> fb = pool.submit(() -> { disB.calc(matB, matA, flowB); flowB.get(0, 0, bbuf); });
+        Future<?> fb = pool.submit(() -> disB.calc(matB, matA, flowB));
         disF.calc(matA, matB, flowF);
-        flowF.get(0, 0, fbuf);
         fb.get();
-
+        long t1 = System.nanoTime();
+        // interleave both 2-channel flows into one 4-channel float image natively, then one bulk copy
+        List<Mat> src = new ArrayList<>(); src.add(flowF); src.add(flowB);
+        List<Mat> dst = new ArrayList<>(); both.create(h, w, org.opencv.core.CvType.CV_32FC4); dst.add(both);
+        Core.mixChannels(src, dst, fromTo);
+        both.get(0, 0, packed);
         FloatBuffer o = out[outIdx]; outIdx = (outIdx + 1) % out.length;
         o.clear();
-        final int px = w * h;
-        for (int i = 0; i < px; i++) {
-            o.put(fbuf[2 * i]).put(fbuf[2 * i + 1]).put(bbuf[2 * i]).put(bbuf[2 * i + 1]);
-        }
+        o.put(packed);
         o.flip();
+        long t2 = System.nanoTime();
+        msDis = msDis == 0 ? (t1 - t0) / 1e6f : msDis * 0.9f + (t1 - t0) / 1e5f;
+        msPack = msPack == 0 ? (t2 - t1) / 1e6f : msPack * 0.9f + (t2 - t1) / 1e5f;
         return new Result(j.seq, false, o, 0f);
     }
 }

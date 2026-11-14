@@ -53,7 +53,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private static final String GRAY_FRAG = "#version 300 es\nprecision highp float;\nuniform highp sampler2D src;\nuniform vec2 uSize;\nout vec4 outColor;\nvoid main() {\n  ivec2 p = ivec2(gl_FragCoord.xy);\n  vec4 o = vec4(0.0);\n  for (int k = 0; k < 4; k++) {\n    vec2 uv = (vec2(float(p.x * 4 + k) + 0.5, float(p.y) + 0.5)) / uSize;\n    o[k] = dot(texture(src, uv).rgb, vec3(0.299, 0.587, 0.114));\n  }\n  outColor = o;\n}";
     // WARP_FRAG: mid-point frame from A and B. flow.rg = A->B, flow.ba = B->A (flow-grid pixels). Pull-back by fixed-point
     // iteration, forward/backward consistency weights, cross-fade where the two warps disagree. Output is stored top row first.
-    private static final String WARP_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D texA;\nuniform highp sampler2D texB;\nuniform highp sampler2D flow;\nuniform vec2 uFlowSize;\nuniform float uT;\nout vec4 outColor;\nvec2 F0(vec2 q) { return textureLod(flow, q, 0.0).rg; }\nvec2 F1(vec2 q) { return textureLod(flow, q, 0.0).ba; }\nvec3 A(vec2 q) { return textureLod(texA, q, 0.0).rgb; }\nvec3 B(vec2 q) { return textureLod(texB, q, 0.0).rgb; }\nvoid main() {\n  vec2 uv = vec2(in_TEXCOORD0.x, 1.0 - in_TEXCOORD0.y);\n  vec2 inv = 1.0 / uFlowSize;\n  vec2 q0 = uv, q1 = uv, f0 = vec2(0.0), f1 = vec2(0.0);\n  for (int i = 0; i < 3; i++) { f0 = F0(q0); q0 = uv - uT * f0 * inv; }\n  for (int i = 0; i < 3; i++) { f1 = F1(q1); q1 = uv - (1.0 - uT) * f1 * inv; }\n  float e0 = length(f0 + F1(q0 + f0 * inv));\n  float e1 = length(f1 + F0(q1 + f1 * inv));\n  float w0 = 1.0 - smoothstep(0.5, 3.0, e0);\n  float w1 = 1.0 - smoothstep(0.5, 3.0, e1);\n  vec3 i0 = A(q0), i1 = B(q1);\n  vec3 col = (w0 * i0 + w1 * i1 + 0.025 * (i0 + i1)) / (w0 + w1 + 0.05);\n  vec2 o = vec2(4.0 / 1920.0, 4.0 / 1080.0);\n  float d = dot(abs(i0 - i1), vec3(0.3333));\n  d += dot(abs(A(q0 + vec2(o.x, 0.0)) - B(q1 + vec2(o.x, 0.0))), vec3(0.3333));\n  d += dot(abs(A(q0 - vec2(o.x, 0.0)) - B(q1 - vec2(o.x, 0.0))), vec3(0.3333));\n  d += dot(abs(A(q0 + vec2(0.0, o.y)) - B(q1 + vec2(0.0, o.y))), vec3(0.3333));\n  d += dot(abs(A(q0 - vec2(0.0, o.y)) - B(q1 - vec2(0.0, o.y))), vec3(0.3333));\n  float fb = smoothstep(0.06, 0.20, d * 0.2);\n  vec3 cf = 0.5 * (A(uv) + B(uv));\n  outColor = vec4(mix(col, cf, fb), 1.0);\n}";
+    private static final String WARP_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D texA;\nuniform highp sampler2D texB;\nuniform highp sampler2D flow;\nuniform vec2 uFlowSize;\nuniform float uT;\nuniform float uEScale;\nout vec4 outColor;\nvec2 F0(vec2 q) { return textureLod(flow, q, 0.0).rg; }\nvec2 F1(vec2 q) { return textureLod(flow, q, 0.0).ba; }\nvec3 A(vec2 q) { return textureLod(texA, q, 0.0).rgb; }\nvec3 B(vec2 q) { return textureLod(texB, q, 0.0).rgb; }\nvoid main() {\n  vec2 uv = vec2(in_TEXCOORD0.x, 1.0 - in_TEXCOORD0.y);\n  vec2 inv = 1.0 / uFlowSize;\n  vec2 q0 = uv, q1 = uv, f0 = vec2(0.0), f1 = vec2(0.0);\n  for (int i = 0; i < 3; i++) { f0 = F0(q0); q0 = uv - uT * f0 * inv; }\n  for (int i = 0; i < 3; i++) { f1 = F1(q1); q1 = uv - (1.0 - uT) * f1 * inv; }\n  float e0 = length(f0 + F1(q0 + f0 * inv)) * uEScale;\n  float e1 = length(f1 + F0(q1 + f1 * inv)) * uEScale;\n  float w0 = 1.0 - smoothstep(0.5, 3.0, e0);\n  float w1 = 1.0 - smoothstep(0.5, 3.0, e1);\n  vec3 i0 = A(q0), i1 = B(q1);\n  vec3 col = (w0 * i0 + w1 * i1 + 0.025 * (i0 + i1)) / (w0 + w1 + 0.05);\n  vec2 o = vec2(4.0 / 1920.0, 4.0 / 1080.0);\n  float d = dot(abs(i0 - i1), vec3(0.3333));\n  d += dot(abs(A(q0 + vec2(o.x, 0.0)) - B(q1 + vec2(o.x, 0.0))), vec3(0.3333));\n  d += dot(abs(A(q0 - vec2(o.x, 0.0)) - B(q1 - vec2(o.x, 0.0))), vec3(0.3333));\n  d += dot(abs(A(q0 + vec2(0.0, o.y)) - B(q1 + vec2(0.0, o.y))), vec3(0.3333));\n  d += dot(abs(A(q0 - vec2(0.0, o.y)) - B(q1 - vec2(0.0, o.y))), vec3(0.3333));\n  float fb = smoothstep(0.06, 0.20, d * 0.2);\n  vec3 cf = 0.5 * (A(uv) + B(uv));\n  outColor = vec4(mix(col, cf, fb), 1.0);\n}";
 
     private static final float[] QUAD = {
             -1f, -1f, 0f, 1f,
@@ -108,6 +108,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private int neuralSlowCount;
 
     // ---- frame interpolation (2x frame rate; one frame of display delay) ----
+    private static final int FLOW_W = 480; // flow grid width (flow cost scales with pixels; 960 measured 140 ms on device)
     private static final boolean FLOW_FAST_PRESET = false; // ULTRAFAST: ~0.2 dB behind FAST in tests, half the time
     private volatile boolean interpWanted;
     private volatile String interpProblem;
@@ -379,7 +380,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (!interpWanted) { if (flow != null) { flow.close(); flow = null; } return false; }
         if (mode == MODE_NEURAL && neuralEngine != null && neuralReady && !neuralEngine.isFullFrame()) return false;
         if (dtMs > 0f && (dtMs < 18f || dtMs > 100f)) return false; // already >= ~55 fps, or too slow to bridge
-        final int fw = Math.max(8, Math.min(960, sw & ~3));
+        final int fw = Math.max(8, Math.min(FLOW_W, sw & ~3));
         final int fh = Math.max(2, Math.round(sh * (float) fw / sw));
         if (flow == null || flow.w != fw || flow.h != fh) {
             if (flow != null) { flow.close(); flow = null; }
@@ -473,7 +474,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (stStart == 0) stStart = now;
         if (now - stStart > 2_000_000_000L) {
             int n = Math.max(1, stMid + stSkip);
-            interpInfo = String.format(java.util.Locale.US, "flow %.0f ms | scale %.0f ms | generated %d/%d frames", flow != null ? flow.avgMs() : 0f, stIngest / n, stMid, n);
+            interpInfo = String.format(java.util.Locale.US, "flow %.0f ms (DIS %.0f, pack %.0f, grid %dx%d) | scale %.0f ms | generated %d/%d frames", flow != null ? flow.avgMs() : 0f, flow != null ? flow.msDis : 0f, flow != null ? flow.msPack : 0f, flow != null ? flow.w : 0, flow != null ? flow.h : 0, stIngest / n, stMid, n);
             Log.i(TAG, "interp: " + interpInfo);
             stMid = 0; stSkip = 0; stIngest = 0; stStart = now;
         }
@@ -560,6 +561,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progWarp, "flow"), 2);
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progWarp, "uFlowSize"), fw, fh);
             GLES20.glUniform1f(GLES20.glGetUniformLocation(progWarp, "uT"), 0.5f);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(progWarp, "uEScale"), 960f / fw);
             drawQuad();
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
