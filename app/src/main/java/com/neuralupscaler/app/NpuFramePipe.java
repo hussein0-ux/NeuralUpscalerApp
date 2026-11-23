@@ -8,7 +8,7 @@ import java.nio.ByteBuffer;
  * If the NPU is late the GL thread moves on (GSR for that frame) and the result is discarded.
  */
 final class NpuFramePipe implements AutoCloseable {
-    private final NpuRunner runner;
+    private final ModelRunner runner;
     private final byte[] inArr;
     private final Object lock = new Object();
     private boolean busy, hasInput, closed;
@@ -18,7 +18,7 @@ final class NpuFramePipe implements AutoCloseable {
     private volatile Throwable error;
     private final Thread thread;
 
-    NpuFramePipe(NpuRunner runner, int inputBytes) {
+    NpuFramePipe(ModelRunner runner, int inputBytes) {
         this.runner = runner;
         this.inArr = new byte[inputBytes];
         thread = new Thread(this::loop, "npu-infer");

@@ -26,14 +26,16 @@ final class SrEngine implements AutoCloseable {
 
     interface Progress { void onTile(int done, int total); }
 
-    private final Interpreter itp;   // CPU path, and tensor metadata (shapes/quantization)
-    private NpuRunner npu;            // Hexagon NPU path (null = CPU)
+    private final Interpreter itp;   // CPU path and tensor metadata for .tflite models (null for ONNX)
+    private ModelRunner npu;          // Hexagon NPU path, or ONNX Runtime (null = CPU Interpreter)
     private final int inZp;
     private final float inScale;
     private final float outQScale;
     private final int outQZp;
     private final int[] outLut = new int[256]; // quantized output -> 0..255 pixel value
     final String backend;
+    /** One line about the model for the "Neural ready" dialog: format, element type, layout, shapes. */
+    final String modelInfo;
     final int tileW, tileH, scale;
     /** true = model tensors are planar [1,3,H,W] (AI Hub QuickSRNet export); false = interleaved [1,H,W,3]. */
     final boolean nchw;
@@ -47,85 +49,121 @@ final class SrEngine implements AutoCloseable {
     private int[] pxBuf;
     private float tileMsCache = -1f;
 
-    SrEngine(Context ctx, Object modelSource, boolean nnapi) throws Exception {
-        ByteBuffer model;
-        InputStream in;
-
-        // Custom Uri (from the picker) or a String (from assets)
-        if (modelSource instanceof Uri) {
-            in = ctx.getContentResolver().openInputStream((Uri) modelSource);
-        } else {
-            in = ctx.getAssets().open((String) modelSource);
-        }
-
-        byte[] modelBytes;
+    /** The picked file (Uri) or an asset path (String), read fully. */
+    private static byte[] readModelBytes(Context ctx, Object modelSource) throws Exception {
+        InputStream in = modelSource instanceof Uri
+                ? ctx.getContentResolver().openInputStream((Uri) modelSource)
+                : ctx.getAssets().open((String) modelSource);
         try (InputStream is = in) {
-            modelBytes = new byte[is.available()];
-            int off = 0, n;
-            while (off < modelBytes.length && (n = is.read(modelBytes, off, modelBytes.length - off)) > 0) off += n;
-            model = ByteBuffer.allocateDirect(modelBytes.length).order(ByteOrder.nativeOrder());
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(Math.max(1 << 16, is.available()));
+            byte[] chunk = new byte[1 << 16];
+            int n;
+            while ((n = is.read(chunk)) > 0) bos.write(chunk, 0, n);
+            return bos.toByteArray();
+        }
+    }
+
+    private static Interpreter newInterpreter(ByteBuffer model, int threads) {
+        Interpreter.Options o = new Interpreter.Options();
+        o.setNumThreads(threads);
+        return new Interpreter(model, o);
+    }
+
+    /**
+     * Opens a .tflite or .onnx model. Everything the GPU passes see is 8-bit RGB in the model's own layout:
+     * float models are converted by their runner. Supported: TFLite uint8 / int8 / float32, ONNX float32 / float16,
+     * NHWC or NCHW, any whole-number scale (1x included). Throws IllegalArgumentException with a readable reason otherwise.
+     * [useNpu] asks for the Hexagon NPU (LiteRT for TFLite, ONNX Runtime QNN for ONNX).
+     */
+    SrEngine(Context ctx, Object modelSource, boolean useNpu) throws Exception {
+        final byte[] modelBytes = readModelBytes(ctx, modelSource);
+        final int zpShift;
+
+        if (ModelFormat.isOnnx(modelBytes)) {
+            OrtRunner ort = new OrtRunner(ctx, modelBytes, useNpu);
+            npu = ort;
+            itp = null;
+            backend = ort.getBackend();
+            modelInfo = ort.getDescription();
+            nchw = ort.getNchw();
+            signed = false;
+            tileW = ort.getTileW(); tileH = ort.getTileH(); scale = ort.getScale();
+            // The runner converts float <-> 8-bit itself, so to the GPU passes this is a plain 8-bit model, value = byte / 255.
+            inScale = 1f / 255f; inZp = 0; outQScale = 1f / 255f; outQZp = 0;
+        } else {
+            if (!ModelFormat.isTflite(modelBytes))
+                throw new IllegalArgumentException("Not a .tflite or .onnx model");
+            ByteBuffer model = ByteBuffer.allocateDirect(modelBytes.length).order(ByteOrder.nativeOrder());
             model.put(modelBytes);
             model.rewind();
-        }
+            Interpreter meta = newInterpreter(model, useNpu ? 1 : 4); // with the NPU the Interpreter is only used for metadata
 
-        // NPU first (LiteRT CompiledModel + Qualcomm HTP). Falls back to the CPU Interpreter.
-        NpuRunner runner = null;
-        String used = "CPU (XNNPACK)";
-        if (nnapi) { // parameter now means "use NPU"
-            try {
-                java.io.File f = new java.io.File(ctx.getCacheDir(), "sr_model.tflite");
-                try (java.io.FileOutputStream os = new java.io.FileOutputStream(f)) { os.write(modelBytes); }
-                runner = new NpuRunner(ctx, f);
-                used = "NPU (LiteRT/QNN)";
-            } catch (Throwable t) {
-                runner = null;
-                used = "CPU (NPU failed: " + t.getClass().getSimpleName() + ")";
+            Tensor ti = meta.getInputTensor(0), to = meta.getOutputTensor(0);
+            int[] is = ti.shape(), os = to.shape();
+            boolean nhwcIn = is.length == 4 && is[3] == 3, nhwcOut = os.length == 4 && os[3] == 3;
+            boolean nchwIn = is.length == 4 && is[1] == 3, nchwOut = os.length == 4 && os[1] == 3;
+            if (nhwcIn && nhwcOut) nchw = false;
+            else if (nchwIn && nchwOut) nchw = true;
+            else throw new IllegalArgumentException("Expected RGB tensors (NHWC or NCHW), got "
+                    + Arrays.toString(is) + " -> " + Arrays.toString(os));
+            boolean u8 = ti.dataType() == DataType.UINT8 && to.dataType() == DataType.UINT8;
+            boolean s8 = ti.dataType() == DataType.INT8 && to.dataType() == DataType.INT8;
+            boolean f32 = ti.dataType() == DataType.FLOAT32 && to.dataType() == DataType.FLOAT32;
+            if (!u8 && !s8 && !f32)
+                throw new IllegalArgumentException("Model must be uint8, int8 or float32 in/out, got "
+                        + ti.dataType() + " -> " + to.dataType());
+
+            // NPU first (LiteRT CompiledModel + Qualcomm HTP). Quantised models fall back to the CPU Interpreter.
+            ModelRunner runner = null;
+            String used = "CPU (XNNPACK)";
+            if (useNpu) {
+                try {
+                    java.io.File f = new java.io.File(ctx.getCacheDir(), "sr_model.tflite");
+                    try (java.io.FileOutputStream os2 = new java.io.FileOutputStream(f)) { os2.write(modelBytes); }
+                    runner = new NpuRunner(ctx, f, f32);
+                    used = "NPU (LiteRT/QNN)";
+                } catch (Throwable t) {
+                    runner = null;
+                    used = "CPU (NPU failed: " + t.getClass().getSimpleName() + ")";
+                }
+            }
+            if (f32 && runner == null)
+                throw new IllegalArgumentException("Float32 TFLite models need the NPU (" + used + "). "
+                        + "Use the quantised w8a8 export, or the ONNX file of the same model.");
+            npu = runner;
+            itp = (useNpu && runner == null) ? newInterpreter(model, 4) : meta; // the NPU failed: give the CPU path its threads
+            if (itp != meta) meta.close();
+            backend = used;
+            modelInfo = "TFLite " + ti.dataType() + " " + (nchw ? "NCHW " : "NHWC ") + Arrays.toString(is) + " -> " + Arrays.toString(os);
+
+            // int8 is handled by shifting everything by +128 so the rest of the pipeline stays "unsigned":
+            // zero-points get +128 here, and the GPU flips the sign bit of every byte at the NPU boundary.
+            zpShift = s8 ? 128 : 0;
+            signed = s8;
+            tileH = nchw ? is[2] : is[1];
+            tileW = nchw ? is[3] : is[2];
+            int oH = nchw ? os[2] : os[1], oW = nchw ? os[3] : os[2];
+            if (oH % tileH != 0 || oW % tileW != 0 || oH / tileH != oW / tileW)
+                throw new IllegalArgumentException("Unsupported output shape " + Arrays.toString(os));
+            scale = oH / tileH;
+            if (f32) {
+                inScale = 1f / 255f; inZp = 0; outQScale = 1f / 255f; outQZp = 0; // NpuRunner converts float <-> 8-bit
+            } else {
+                inScale = ti.quantizationParams().getScale();
+                inZp = ti.quantizationParams().getZeroPoint() + zpShift;
+                outQScale = to.quantizationParams().getScale();
+                outQZp = to.quantizationParams().getZeroPoint() + zpShift;
             }
         }
-        npu = runner;
 
-        Interpreter.Options o = new Interpreter.Options();
-        o.setNumThreads(npu != null ? 1 : 4); // with NPU the Interpreter is only used for metadata
-        Interpreter tmp = new Interpreter(model, o);
-        itp = tmp;
-        backend = used;
-
-        Tensor ti = itp.getInputTensor(0), to = itp.getOutputTensor(0);
-        int[] is = ti.shape(), os = to.shape();
-        boolean nhwcIn = is.length == 4 && is[3] == 3, nhwcOut = os.length == 4 && os[3] == 3;
-        boolean nchwIn = is.length == 4 && is[1] == 3, nchwOut = os.length == 4 && os[1] == 3;
-        if (nhwcIn && nhwcOut) nchw = false;
-        else if (nchwIn && nchwOut) nchw = true;
-        else throw new IllegalArgumentException("Expected RGB tensors (NHWC or NCHW), got "
-                + Arrays.toString(is) + " -> " + Arrays.toString(os));
-        boolean u8 = ti.dataType() == DataType.UINT8 && to.dataType() == DataType.UINT8;
-        boolean s8 = ti.dataType() == DataType.INT8 && to.dataType() == DataType.INT8;
-        if (!u8 && !s8)
-            throw new IllegalArgumentException("Model must be uint8 or int8 (w8a8) in/out, got "
-                    + ti.dataType() + " -> " + to.dataType());
-        // int8 is handled by shifting everything by +128 so the rest of the pipeline stays "unsigned":
-        // zero-points get +128 here, and NpuRunner flips the sign bit of every byte at the NPU boundary.
-        final int zpShift = s8 ? 128 : 0;
-        signed = s8;
-        tileH = nchw ? is[2] : is[1];
-        tileW = nchw ? is[3] : is[2];
-        int oH = nchw ? os[2] : os[1], oW = nchw ? os[3] : os[2];
-        if (oH % tileH != 0 || oW % tileW != 0 || oH / tileH != oW / tileW)
-            throw new IllegalArgumentException("Unsupported output shape " + Arrays.toString(os));
-        scale = oH / tileH;
         if (signed && !(npu != null && tileW >= 480 && tileH >= 270))
             throw new IllegalArgumentException("int8 models are only supported as full-frame NPU models (" + backend + ").");
         if (nchw && !(npu != null && tileW >= 480 && tileH >= 270 && tileW % 4 == 0))
-            throw new IllegalArgumentException("Planar (NCHW) models are only supported as full-frame NPU models"
-                    + " (NPU " + (npu != null ? "ok" : "unavailable: " + backend) + ", input " + tileW + "x" + tileH + ").");
+            throw new IllegalArgumentException("Planar (NCHW) models are only supported as full-frame models on the NPU or ONNX Runtime"
+                    + " (backend: " + backend + ", input " + tileW + "x" + tileH + ").");
 
-        inScale = ti.quantizationParams().getScale();
-        inZp = ti.quantizationParams().getZeroPoint() + zpShift;
-        float osc = to.quantizationParams().getScale();
-        int oz = to.quantizationParams().getZeroPoint() + zpShift;
-        outQScale = osc; outQZp = oz;
         for (int q = 0; q < 256; q++) {
-            int v = Math.round((q - oz) * osc * 255f);
+            int v = Math.round((q - outQZp) * outQScale * 255f);
             outLut[q] = v < 0 ? 0 : Math.min(v, 255);
         }
 
@@ -179,7 +217,7 @@ final class SrEngine implements AutoCloseable {
     }
 
     boolean isFullFrame() { return npu != null && tileW >= 480 && tileH >= 270; }
-    NpuRunner npuRunner() { return npu; }
+    ModelRunner npuRunner() { return npu; }
     float inQScale() { return inScale == 0f ? 1f / 255f : inScale; }
     int inQZp() { return inZp; }
     float outQScale() { return outQScale; }
@@ -342,6 +380,6 @@ final class SrEngine implements AutoCloseable {
 
     @Override public void close() {
         if (npu != null) npu.close();
-        itp.close();
+        if (itp != null) itp.close();
     }
 }

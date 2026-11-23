@@ -141,7 +141,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                         final float budget = 1000f / Math.max(1f, fps) * 0.7f;
                         String t = "";
                         if (ok.isFullFrame()) { // benchmark is cached by realtimeVerdict, so this is instant
-                            NpuRunner r = ok.npuRunner();
+                            ModelRunner r = ok.npuRunner();
                             t = String.format(Locale.US, "\nModel input %dx%d -> %dx%d\n%.1f ms/frame [write %.1f | NPU %.1f | read %.1f]",
                                     ok.tileW, ok.tileH, ok.tileW * ok.scale, ok.tileH * ok.scale,
                                     ok.benchmarkFullFrameMs(), r.getTWrite(), r.getTRun(), r.getTRead());
@@ -151,7 +151,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                             else
                                 t += String.format(Locale.US, "\nSINGLE TILE: frame rescaled to %dx%d first", ok.tileW, ok.tileH);
                         }
-                        final String readyMsg = String.format(Locale.US, "Neural ready: %dx, %s", ok.scale, ok.backend) + t;
+                        final String readyMsg = String.format(Locale.US, "Neural ready: %dx, %s\n%s", ok.scale, ok.backend, ok.modelInfo) + t;
                         glView.queueEvent(() -> {
                             SrEngine old = renderer.getNeuralEngine();
                             renderer.setNeuralEngine(ok, budget);
@@ -479,7 +479,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         
         ViewGroup settingsContent = (ViewGroup) algoGroup.getParent();
         MaterialButton tfliteBtn = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
-        tfliteBtn.setText("Load Custom TFLite for Video (Slow)");
+        tfliteBtn.setText("Load custom model for video (.tflite / .onnx)");
         tfliteBtn.setOnClickListener(v -> videoModelPicker.launch("*/*"));
         int index = settingsContent.indexOfChild(algoGroup);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);

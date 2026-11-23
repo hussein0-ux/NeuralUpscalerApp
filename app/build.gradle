@@ -15,7 +15,14 @@ android {
         versionName "3.1"
         ndk { abiFilters 'arm64-v8a' } // NPU runtime is arm64 only
     }
-    packaging { jniLibs { useLegacyPackaging = true } } // needed by Qualcomm NPU runtime libs
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true // needed by Qualcomm NPU runtime libs
+            // LiteRT and ONNX Runtime both ship Qualcomm QNN libraries; keep one copy of each instead of failing the merge.
+            pickFirsts.add('**/libQnn*.so')
+            pickFirsts.add('**/libc++_shared.so')
+        }
+    }
 
     buildTypes {
         release { minifyEnabled false }
@@ -33,6 +40,7 @@ dependencies {
     implementation 'com.google.ai.edge.litert:litert:2.3.0'      // Interpreter + CompiledModel
     implementation 'com.google.ai.edge.litert:litert-gpu:2.3.0'  // GPU accelerator (also the NPU fallback)
     implementation 'com.google.ai.edge.litert:litert-npu-runtime-qualcomm:2.3.0' // Qualcomm NPU dispatch + compiler plugin
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android-qnn:1.27.0' // .onnx models on the Hexagon NPU (QNN execution provider)
     implementation 'org.opencv:opencv:4.9.0'                       // DIS optical flow for frame interpolation
     implementation 'androidx.media3:media3-exoplayer:1.4.1'
     implementation 'androidx.media3:media3-exoplayer-hls:1.4.1'
