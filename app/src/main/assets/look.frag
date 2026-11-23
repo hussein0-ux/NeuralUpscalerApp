@@ -9,7 +9,28 @@ uniform float uClarity;  // 0 = off
 uniform float uVibrance; // 0 = off
 uniform float uLutAmt;   // 0 = off, 1 = full LUT
 uniform vec2 uLutMap;    // col * x + y maps 0..1 onto the LUT's texel centres
+uniform float uGrain;    // 0 = off
+uniform float uFrame;    // changes every presented frame, so the grain is new each frame
 out vec4 outColor;
+
+float hash12(vec2 p)
+{
+	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+	p3 += dot(p3, p3.yzx + 33.33);
+	return fract((p3.x + p3.y) * p3.z);
+}
+
+// Zero-mean noise with standard deviation about 1 and grains about 1.5 pixels across.
+// Bilinear blend of a hash lattice; the blend lowers the deviation to 0.667 of the hash's, so scale it back up.
+float grainNoise(vec2 p, vec2 seed)
+{
+	vec2 q = p / 1.5;
+	vec2 i = floor(q) + seed;
+	vec2 f = fract(q);
+	float v = mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), f.x),
+	              mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), f.x), f.y);
+	return (v - 0.5) * 3.4641 * 1.5; // uniform [0,1] has deviation 0.2887, so 3.4641 makes it 1
+}
 
 void main()
 {
@@ -38,6 +59,14 @@ void main()
 	if (uLutAmt > 0.0)
 	{
 		c = mix(c, texture(uLut, c * uLutMap.x + uLutMap.y).rgb, uLutAmt);
+	}
+
+	// Anti-plastic grain: new every frame, strongest in the midtones, same on all channels (luma grain).
+	if (uGrain > 0.0)
+	{
+		float l = dot(c, lw);
+		float n = grainNoise(gl_FragCoord.xy, vec2(uFrame * 13.37, uFrame * 7.77));
+		c = clamp(c + vec3(n * uGrain * 0.03 * (0.3 + 0.7 * 4.0 * l * (1.0 - l))), 0.0, 1.0);
 	}
 
 	outColor = vec4(c, 1.0);

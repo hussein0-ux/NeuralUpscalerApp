@@ -102,7 +102,8 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     // Look pass (LUT, clarity, vibrance on the finished frame) and GSR source cleanup (AA, dither, detail). All off by default.
     private volatile int lutIdx = -1;
     private volatile float lutAmt = 1f, clarity, vibrance, aaAmt, ditherAmt, detailAmt;
-    private volatile float denoiseAmt;
+    private volatile float denoiseAmt, grainAmt;
+    private int lookFrame;
     private int progLook, progClean, progOesDn;
     private int lookFbo, lookTex, lookW, lookH, cleanFbo, cleanTex, cleanW, cleanH;
     private int lutTex, lutSize, loadedLut = -2; // -2 = nothing loaded yet
@@ -186,9 +187,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     /**
      * Look settings, any thread. [lut] is an index into LUT_ASSETS or -1; the rest are 0..1.
      * [aa], [dither] and [detail] only apply to GSR output; [lutStrength], [clarity] and [vibrance] apply to every mode;
-     * [denoise] cleans the decoded frame before any upscaler.
+     * [denoise] cleans the decoded frame before any upscaler; [grain] adds fine animated film grain after everything else.
      */
-    public void setLook(int lut, float lutStrength, float clarity, float vibrance, float aa, float dither, float detail, float denoise) {
+    public void setLook(int lut, float lutStrength, float clarity, float vibrance, float aa, float dither, float detail, float denoise, float grain) {
         this.lutIdx = lut < LUT_ASSETS.length ? lut : -1;
         this.lutAmt = clamp01(lutStrength);
         this.clarity = clamp01(clarity);
@@ -199,6 +200,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         final float dn = clamp01(denoise);
         if (dn != this.denoiseAmt) fboDirty = true; // the denoise runs in the OES copy, so a paused frame must be copied again
         this.denoiseAmt = dn;
+        this.grainAmt = clamp01(grain);
         view.requestRender();
     }
     private static float clamp01(float v) { return Math.max(0f, Math.min(1f, v)); }
@@ -448,7 +450,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     // beginScreen() just binds the screen and endScreen() does nothing.
     // ---------------------------------------------------------------------------------------------------
     private boolean lookWanted() {
-        return progLook != 0 && ((lutIdx >= 0 && lutAmt > 0f) || clarity > 0f || vibrance > 0f);
+        return progLook != 0 && ((lutIdx >= 0 && lutAmt > 0f) || clarity > 0f || vibrance > 0f || grainAmt > 0f);
     }
 
     private void beginScreen() {
@@ -476,6 +478,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uClarity"), clarity);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uVibrance"), vibrance);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uLutAmt"), useLut ? lutAmt : 0f);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uGrain"), grainAmt);
+        lookFrame = (lookFrame + 1) & 63;
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uFrame"), lookFrame);
         // LUT texel centres: col * (N-1)/N + 0.5/N
         GLES20.glUniform2f(GLES20.glGetUniformLocation(progLook, "uLutMap"), lutSize > 0 ? (lutSize - 1f) / lutSize : 1f, lutSize > 0 ? 0.5f / lutSize : 0f);
         drawQuad();

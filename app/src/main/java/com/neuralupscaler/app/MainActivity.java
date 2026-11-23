@@ -97,8 +97,20 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private TextView interpInfoTv;
     private int modeIndex = UpscaleRenderer.MODE_GSR, resIndex = 0, sharpPct = 80, aspectMode = 0, speedIndex = 2;
     // Look settings. lutUi 0 = no LUT, 1.. = LUT_LABELS[lutUi] (index lutUi - 1 in UpscaleRenderer.LUT_ASSETS). Percentages, all off by default.
+    /**
+     * Look presets: {denoise, LUT strength, clarity, vibrance, edge AA, dither, detail, grain, upscale sharpness}, LUT chip index.
+     * Order matches the rows added in setupLookSettings().
+     */
+    private static final String[] PRESET_NAMES = {"Live action", "Animation", "Heavy compression", "Reset"};
+    private static final int[][] PRESET_VALUES = {
+            {35, 100, 20, 10, 40, 0, 0, 20, 50},
+            {0, 100, 0, 10, 40, 30, 30, 0, 50},
+            {60, 100, 10, 0, 40, 30, 0, 30, 50},
+            {0, 100, 0, 0, 0, 0, 0, 0, 80},
+    };
+    private final List<Slider> lookSliders = new ArrayList<>();
     private static final String[] LUT_LABELS = {"Off", "HyperReal Rec709", "Punchy Rec709", "Apple Log (clips highlights)", "Punchy Apple Log (clips highlights)"};
-    private int lutUi = 0, lutPct = 100, clarityPct = 0, vibrancePct = 0, aaPct = 0, ditherPct = 0, detailPct = 0, denoisePct = 0;
+    private int lutUi = 0, lutPct = 100, clarityPct = 0, vibrancePct = 0, aaPct = 0, ditherPct = 0, detailPct = 0, denoisePct = 0, grainPct = 0;
     private boolean fullscreen, scrubbing, syncing, gsrSupported, glInfoShown, sheetShowing, hasMedia;
     private int srcW, srcH;
     private float srcPar = 1f;
@@ -590,6 +602,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         addLookRow(rows, "Edge anti-aliasing (GSR only)", aaPct, v -> aaPct = v);
         addLookRow(rows, "Dither / fence cleanup (GSR only)", ditherPct, v -> ditherPct = v);
         addLookRow(rows, "Small-detail sharpen (GSR only)", detailPct, v -> detailPct = v);
+        addLookRow(rows, "Grain (keeps skin from looking plastic)", grainPct, v -> grainPct = v);
+        setupPresets();
     }
 
     private void addLookRow(LinearLayout parent, String label, int initialPct, java.util.function.IntConsumer set) {
@@ -597,6 +611,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         ((TextView) row.findViewById(R.id.rowLabel)).setText(label);
         final TextView value = row.findViewById(R.id.rowValue);
         final Slider slider = row.findViewById(R.id.rowSlider);
+        lookSliders.add(slider);
         slider.setValue(initialPct);
         value.setText(initialPct + "%");
         slider.addOnChangeListener((s, v, fromUser) -> {
@@ -612,9 +627,27 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         parent.addView(row);
     }
 
+    /** One chip per preset. A preset only moves sliders; the sliders' own listeners apply and save the result. */
+    private void setupPresets() {
+        LinearLayout row = findViewById(R.id.presetRow);
+        for (int p = 0; p < PRESET_NAMES.length; p++) {
+            final int[] v = PRESET_VALUES[p];
+            Chip chip = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, row, false);
+            chip.setText(PRESET_NAMES[p]);
+            chip.setCheckable(false);
+            chip.setOnClickListener(c -> {
+                for (int i = 0; i < lookSliders.size(); i++) lookSliders.get(i).setValue(v[i]);
+                sharpSlider.setValue(v[8]);
+                lutGroup.check(lutIds.get(0)); // presets never use a colour grade
+                saveSettings();
+            });
+            row.addView(chip);
+        }
+    }
+
     private void applyLook() {
         renderer.setLook(lutUi - 1, lutPct / 100f, clarityPct / 100f, vibrancePct / 100f,
-                aaPct / 100f, ditherPct / 100f, detailPct / 100f, denoisePct / 100f);
+                aaPct / 100f, ditherPct / 100f, detailPct / 100f, denoisePct / 100f, grainPct / 100f);
     }
 
     private void syncSettingsUi() {
@@ -657,6 +690,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         ditherPct = prefs.getInt("ditherPct", 0);
         detailPct = prefs.getInt("detailPct", 0);
         denoisePct = prefs.getInt("denoisePct", 0);
+        grainPct = prefs.getInt("grainPct", 0);
     }
 
     private void saveSettings() {
@@ -675,6 +709,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .putInt("ditherPct", ditherPct)
                 .putInt("detailPct", detailPct)
                 .putInt("denoisePct", denoisePct)
+                .putInt("grainPct", grainPct)
                 .apply();
     }
 
