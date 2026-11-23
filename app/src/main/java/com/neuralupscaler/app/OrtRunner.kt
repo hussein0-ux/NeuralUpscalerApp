@@ -71,7 +71,7 @@ class OrtRunner(ctx: Context, modelBytes: ByteArray, useNpu: Boolean) : ModelRun
         session = opened ?: env.createSession(modelBytes, OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) })
         backend = used
 
-        require(session.numInputs == 1 && session.numOutputs == 1) {
+        require(session.numInputs.toInt() == 1 && session.numOutputs.toInt() == 1) {
             "The ONNX model must have exactly one input and one output, got ${session.numInputs} and ${session.numOutputs}"
         }
         inputName = session.inputNames.first()
