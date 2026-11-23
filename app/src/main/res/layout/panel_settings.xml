@@ -140,37 +140,33 @@
                 android:valueTo="100"
                 app:labelBehavior="gone" />
 
-            <LinearLayout
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:text="Colour grade (LUT)"
+                android:textAppearance="?attr/textAppearanceLabelLarge" />
+
+            <HorizontalScrollView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
+                android:scrollbars="none">
 
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="Look (contrast, depth, colour)"
-                    android:textAppearance="?attr/textAppearanceLabelLarge" />
-
-                <TextView
-                    android:id="@+id/lookLabel"
+                <com.google.android.material.chip.ChipGroup
+                    android:id="@+id/lutGroup"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="0%"
-                    android:textColor="?attr/colorSecondary" />
-            </LinearLayout>
+                    app:selectionRequired="true"
+                    app:singleLine="true"
+                    app:singleSelection="true" />
+            </HorizontalScrollView>
 
-            <com.google.android.material.slider.Slider
-                android:id="@+id/lookSlider"
+            <!-- Look sliders (LUT strength, clarity, vibrance, GSR cleanup) are added here from MainActivity. -->
+            <LinearLayout
+                android:id="@+id/lookRows"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:stepSize="5"
-                android:value="0"
-                android:valueFrom="0"
-                android:valueTo="100"
-                app:labelBehavior="gone" />
+                android:orientation="vertical" />
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>
 

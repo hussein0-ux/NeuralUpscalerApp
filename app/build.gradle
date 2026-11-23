@@ -29,6 +29,7 @@ android {
 }
 
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
     implementation 'com.google.ai.edge.litert:litert:2.3.0'      // Interpreter + CompiledModel
     implementation 'com.google.ai.edge.litert:litert-gpu:2.3.0'  // GPU accelerator (also the NPU fallback)
     implementation 'com.google.ai.edge.litert:litert-npu-runtime-qualcomm:2.3.0' // Qualcomm NPU dispatch + compiler plugin

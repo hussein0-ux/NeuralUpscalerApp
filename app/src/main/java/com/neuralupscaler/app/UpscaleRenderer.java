@@ -70,6 +70,19 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private final AtomicBoolean frameAvailable = new AtomicBoolean(false);
     private final Handler handler = new Handler(Looper.getMainLooper());
 
+    /** Colour LUTs offered in the settings panel (33^3 .cube files in assets). The look setting is an index into this array, -1 = none. */
+    public static final String[] LUT_ASSETS = {
+            "hyperreal_rec709_33.cube", "hyperreal_punchy_rec709_33.cube",
+            "hyperreal_applelog_33.cube", "hyperreal_punchy_applelog_33.cube"};
+
+    // Look pass (LUT, clarity, vibrance on the finished frame) and GSR source cleanup (AA, dither, detail). All off by default.
+    private volatile int lutIdx = -1;
+    private volatile float lutAmt = 1f, clarity, vibrance, aaAmt, ditherAmt, detailAmt;
+    private int progLook, progClean;
+    private int lookFbo, lookTex, lookW, lookH, cleanFbo, cleanTex, cleanW, cleanH;
+    private int lutTex, lutSize, loadedLut = -2; // -2 = nothing loaded yet
+    private boolean lookActive;
+
     private int oesTex;
     private int progOes, progCubic, progGsr;
     private int fbo, fboTex, fboW, fboH;
@@ -145,6 +158,21 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     public void setMode(int m) { mode = m; view.requestRender(); }
     public void setSharpness(float s) { sharp = Math.max(0f, Math.min(1f, s)); view.requestRender(); }
+    /**
+     * Look settings, any thread. [lut] is an index into LUT_ASSETS or -1; the rest are 0..1.
+     * [aa], [dither] and [detail] only apply to GSR output; [lutStrength], [clarity] and [vibrance] apply to every mode.
+     */
+    public void setLook(int lut, float lutStrength, float clarity, float vibrance, float aa, float dither, float detail) {
+        this.lutIdx = lut < LUT_ASSETS.length ? lut : -1;
+        this.lutAmt = clamp01(lutStrength);
+        this.clarity = clamp01(clarity);
+        this.vibrance = clamp01(vibrance);
+        this.aaAmt = clamp01(aa);
+        this.ditherAmt = clamp01(dither);
+        this.detailAmt = clamp01(detail);
+        view.requestRender();
+    }
+    private static float clamp01(float v) { return Math.max(0f, Math.min(1f, v)); }
     public void setSourceSize(int w, int h) { srcW = w; srcH = h; view.requestRender(); }
     public int getOutW() { return outW; }
     public int getOutH() { return outH; }
@@ -190,6 +218,8 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         srFbo[0] = 0; srFbo[1] = 0; srTexRing[0] = 0; srTexRing[1] = 0; srValid[0] = false; srValid[1] = false; srW = 0; srH = 0;
         interpWasOn = false; havePrev = false; lastShown = -1; prevGray = null; timerGen++;
         progPack = 0; mdlFbo = 0; mdlTex = 0; packFbo = 0; packTex = 0; mdlW = 0; mdlH = 0; rgbTex = 0; rgbTexW = 0; rgbTexH = 0; rgbValid = false;
+        progLook = 0; progClean = 0; lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0;
+        lutTex = 0; loadedLut = -2; lookActive = false;
         frameAvailable.set(false);
 
         int[] t = new int[1];
@@ -203,6 +233,12 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
         progOes = build(OES_VERT, OES_FRAG);
         progCubic = build("#version 300 es\n" + UP_VERT_BODY, CUBIC_FRAG);
+        try {
+            progLook = build("#version 300 es\n" + UP_VERT_BODY, readAsset("look.frag"));
+            progClean = build("#version 300 es\n" + UP_VERT_BODY, readAsset("cleanup.frag"));
+        } catch (Exception e) {
+            Log.w(TAG, "Look shaders not available: " + e.getMessage());
+        }
 
         String gsrError = null;
         progGsr = 0;
@@ -326,13 +362,13 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     /** Draws a plain RGBA frame texture (top row first) to the screen with the GSR / bicubic / bilinear shaders. */
     private void presentSource(int tex, int w, int h, int m) {
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-        GLES20.glViewport(0, 0, surfW, surfH);
         int prog = (m == MODE_GSR && progGsr != 0) ? progGsr : progCubic;
         if (prog == 0) return;
+        final int src = prog == progGsr ? cleanSource(tex, w, h) : tex; // AA / dither / detail feed GSR only
+        beginScreen();
         GLES20.glUseProgram(prog);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, src);
         GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "ps0"), 0);
         float[] vi = {1f / w, 1f / h, w, h};
         GLES20.glUniform4fv(GLES20.glGetUniformLocation(prog, "ViewportInfo"), 1, vi, 0);
@@ -348,12 +384,12 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform1f(GLES20.glGetUniformLocation(prog, "uSharp"), m == MODE_BILINEAR ? 0f : sharp * 0.8f);
         }
         drawQuad();
+        endScreen();
     }
 
     /** Draws an already-upscaled neural frame (plain RGBA, top row first) to the screen. */
     private void presentNeuralTex(int tex, int w, int h) {
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-        GLES20.glViewport(0, 0, surfW, surfH);
+        beginScreen();
         GLES20.glUseProgram(progCubic);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
@@ -367,6 +403,117 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uFlipY"), 0);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progCubic, "uSharp"), 0f);
         drawQuad();
+        endScreen();
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Look pass. Every draw that ends on the screen goes beginScreen() ... endScreen(). With a look setting on, the frame
+    // is drawn into an output-sized texture first and endScreen() runs look.frag from it to the screen; otherwise
+    // beginScreen() just binds the screen and endScreen() does nothing.
+    // ---------------------------------------------------------------------------------------------------
+    private boolean lookWanted() {
+        return progLook != 0 && ((lutIdx >= 0 && lutAmt > 0f) || clarity > 0f || vibrance > 0f);
+    }
+
+    private void beginScreen() {
+        lookActive = lookWanted() && ensureTarget(true);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, lookActive ? lookFbo : 0);
+        GLES20.glViewport(0, 0, surfW, surfH);
+    }
+
+    private void endScreen() {
+        if (!lookActive) return;
+        lookActive = false;
+        final int lut = lutIdx;
+        if (lut != loadedLut) loadLutTexture(lut);
+        final boolean useLut = lut >= 0 && lutTex != 0 && lutAmt > 0f;
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        GLES20.glViewport(0, 0, surfW, surfH);
+        GLES20.glUseProgram(progLook);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE3);
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, useLut ? lutTex : 0);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lookTex);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progLook, "ps0"), 0);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progLook, "uLut"), 3);
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(progLook, "uRes"), surfW, surfH);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uClarity"), clarity);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uVibrance"), vibrance);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uLutAmt"), useLut ? lutAmt : 0f);
+        // LUT texel centres: col * (N-1)/N + 0.5/N
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(progLook, "uLutMap"), lutSize > 0 ? (lutSize - 1f) / lutSize : 1f, lutSize > 0 ? 0.5f / lutSize : 0f);
+        drawQuad();
+    }
+
+    /** GSR source cleanup: returns the texture GSR should read (a cleaned copy of [tex], or [tex] itself when all three are off). */
+    private int cleanSource(int tex, int w, int h) {
+        if (progClean == 0 || (aaAmt <= 0f && ditherAmt <= 0f && detailAmt <= 0f)) return tex;
+        if (!ensureTarget(false, w, h)) return tex;
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, cleanFbo);
+        GLES20.glViewport(0, 0, w, h);
+        GLES20.glUseProgram(progClean);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progClean, "ps0"), 0);
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(progClean, "uTexel"), 1f / w, 1f / h);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progClean, "uAa"), aaAmt);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progClean, "uDither"), ditherAmt);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progClean, "uDetail"), detailAmt);
+        drawQuad();
+        return cleanTex;
+    }
+
+    /** Look target (output-sized) when [look], else the cleanup target (source-sized). False if the framebuffer can't be made. */
+    private boolean ensureTarget(boolean look) { return ensureTarget(look, surfW, surfH); }
+
+    private boolean ensureTarget(boolean look, int w, int h) {
+        if (w <= 0 || h <= 0) return false;
+        final int fboId = look ? lookFbo : cleanFbo, texId = look ? lookTex : cleanTex;
+        if (fboId != 0 && (look ? lookW == w && lookH == h : cleanW == w && cleanH == h)) return true;
+        if (fboId != 0) { GLES20.glDeleteFramebuffers(1, new int[]{fboId}, 0); GLES20.glDeleteTextures(1, new int[]{texId}, 0); }
+        try {
+            int[] a = makeFbo(w, h);
+            if (look) { lookFbo = a[0]; lookTex = a[1]; lookW = w; lookH = h; }
+            else { cleanFbo = a[0]; cleanTex = a[1]; cleanW = w; cleanH = h; }
+            return true;
+        } catch (IllegalStateException e) {
+            Log.e(TAG, "Look target failed: " + e.getMessage());
+            if (look) { lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; } else { cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0; }
+            return false;
+        }
+    }
+
+    /** Uploads the chosen .cube as a 3D texture on unit 3. idx -1 = none. */
+    private void loadLutTexture(int idx) {
+        loadedLut = idx;
+        if (lutTex != 0) { GLES20.glDeleteTextures(1, new int[]{lutTex}, 0); lutTex = 0; }
+        lutSize = 0;
+        if (idx < 0) return;
+        try {
+            CubeLut lut = CubeLutKt.parseCube(readAsset(LUT_ASSETS[idx]));
+            float[] rgb = lut.getRgb();
+            FloatBuffer data = ByteBuffer.allocateDirect(rgb.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+            data.put(rgb).position(0);
+            int[] id = new int[1];
+            GLES20.glGetError(); // clear any error left by earlier code, so only this upload is judged below
+            GLES20.glGenTextures(1, id, 0);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE3);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, id[0]);
+            GLES30.glTexImage3D(GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB16F, lut.getSize(), lut.getSize(), lut.getSize(), 0,
+                    GLES30.GL_RGB, GLES30.GL_FLOAT, data);
+            for (int axis : new int[]{GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_TEXTURE_WRAP_R})
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, axis, GLES30.GL_CLAMP_TO_EDGE);
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR);
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            if (GLES20.glGetError() != GLES20.GL_NO_ERROR) throw new IllegalStateException("GL error while uploading the LUT");
+            lutTex = id[0];
+            lutSize = lut.getSize();
+        } catch (Throwable t) {
+            Log.e(TAG, "LUT not available, colour grade skipped", t);
+            lutTex = 0;
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        }
     }
 
     // ---------------------------------------------------------------------------------------------------
@@ -621,8 +768,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, upBmp);
             }
 
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-            GLES20.glViewport(0, 0, surfW, surfH);
+            beginScreen();
             GLES20.glClearColor(0f, 0f, 0f, 1f);
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
 
@@ -636,6 +782,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uMode"), 0);
             GLES20.glUniform1f(GLES20.glGetUniformLocation(progCubic, "uSharp"), 0f);
             drawQuad();
+            endScreen();
 
             // Governor-lite: if neural can't hold the frame budget, drop to GSR automatically.
             float ms = (System.nanoTime() - t0) / 1e6f;
@@ -789,8 +936,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, srFbo[captureSlot]);
                 GLES20.glViewport(0, 0, ow, oh);
             } else {
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-                GLES20.glViewport(0, 0, surfW, surfH);
+                beginScreen();
             }
             GLES20.glUseProgram(progCubic);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
@@ -810,6 +956,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uPlanar"), 0);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uSigned"), 0);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uFlipY"), 0);
+            if (!cap) endScreen(); // after the uniform resets above, which need progCubic to still be current
 
             float ms = (System.nanoTime() - t0) / 1e6f;
             neuralEma = neuralEma == 0f ? ms : neuralEma * 0.9f + ms * 0.1f;
@@ -954,8 +1101,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, srFbo[captureSlot]);
                 GLES20.glViewport(0, 0, ow, oh);
             } else {
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-                GLES20.glViewport(0, 0, surfW, surfH);
+                beginScreen();
             }
             GLES20.glUseProgram(progCubic);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
@@ -974,6 +1120,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uAff"), 0f, 0f);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uPlanar"), 0);
             GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "uSigned"), 0);
+            if (!cap) endScreen(); // after the uniform resets above, which need progCubic to still be current
 
             float ms = (System.nanoTime() - t0) / 1e6f;
             neuralEma = neuralEma == 0f ? ms : neuralEma * 0.9f + ms * 0.1f;

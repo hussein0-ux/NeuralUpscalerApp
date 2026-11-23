@@ -89,13 +89,16 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private MaterialButton playPauseBtn, settingsBtn, speedBtn, aspectBtn, ccBtn, fsBtn, audioBtn, subsBtn;
     private MaterialButtonToggleGroup algoGroup;
     private MaterialButton algoGsrBtn;
-    private ChipGroup resGroup, speedGroup;
-    private final List<Integer> resIds = new ArrayList<>(), speedIds = new ArrayList<>();
+    private ChipGroup resGroup, speedGroup, lutGroup;
+    private final List<Integer> resIds = new ArrayList<>(), speedIds = new ArrayList<>(), lutIds = new ArrayList<>();
 
     // state
     private boolean interpOn;
     private TextView interpInfoTv;
     private int modeIndex = UpscaleRenderer.MODE_GSR, resIndex = 0, sharpPct = 80, aspectMode = 0, speedIndex = 2;
+    // Look settings. lutUi 0 = no LUT, 1.. = LUT_LABELS[lutUi] (index lutUi - 1 in UpscaleRenderer.LUT_ASSETS). Percentages, all off by default.
+    private static final String[] LUT_LABELS = {"Off", "HyperReal Rec709", "Punchy Rec709", "Apple Log (clips highlights)", "Punchy Apple Log (clips highlights)"};
+    private int lutUi = 0, lutPct = 100, clarityPct = 0, vibrancePct = 0, aaPct = 0, ditherPct = 0, detailPct = 0;
     private boolean fullscreen, scrubbing, syncing, gsrSupported, glInfoShown, sheetShowing, hasMedia;
     private int srcW, srcH;
     private float srcPar = 1f;
@@ -310,6 +313,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         algoGsrBtn = findViewById(R.id.algoGsr);
         resGroup = findViewById(R.id.resGroup);
         speedGroup = findViewById(R.id.speedGroup);
+        lutGroup = findViewById(R.id.lutGroup);
     }
 
     private void createPlayer() {
@@ -557,7 +561,59 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         audioBtn.setOnClickListener(v -> showTrackDialog(C.TRACK_TYPE_AUDIO));
         findViewById(R.id.openBtn).setOnClickListener(v -> pick("video/*", REQ_VIDEO));
         findViewById(R.id.urlBtn).setOnClickListener(v -> showUrlDialog());
+        setupLookSettings();
         syncSettingsUi();
+    }
+
+    /** LUT chips and the look sliders. Rows are built here so adding a setting is one line. */
+    private void setupLookSettings() {
+        for (String label : LUT_LABELS) {
+            Chip chip = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, lutGroup, false);
+            chip.setText(label);
+            int id = View.generateViewId();
+            chip.setId(id);
+            lutIds.add(id);
+            lutGroup.addView(chip);
+        }
+        lutGroup.check(lutIds.get(lutUi));
+        lutGroup.setOnCheckedStateChangeListener((group, ids) -> {
+            if (ids.isEmpty()) return;
+            lutUi = Math.max(0, lutIds.indexOf(ids.get(0)));
+            applyLook();
+            saveSettings();
+        });
+        LinearLayout rows = findViewById(R.id.lookRows);
+        addLookRow(rows, "LUT strength", lutPct, v -> lutPct = v);
+        addLookRow(rows, "Clarity", clarityPct, v -> clarityPct = v);
+        addLookRow(rows, "Vibrance", vibrancePct, v -> vibrancePct = v);
+        addLookRow(rows, "Edge anti-aliasing (GSR only)", aaPct, v -> aaPct = v);
+        addLookRow(rows, "Dither / fence cleanup (GSR only)", ditherPct, v -> ditherPct = v);
+        addLookRow(rows, "Small-detail sharpen (GSR only)", detailPct, v -> detailPct = v);
+    }
+
+    private void addLookRow(LinearLayout parent, String label, int initialPct, java.util.function.IntConsumer set) {
+        View row = getLayoutInflater().inflate(R.layout.row_slider, parent, false);
+        ((TextView) row.findViewById(R.id.rowLabel)).setText(label);
+        final TextView value = row.findViewById(R.id.rowValue);
+        final Slider slider = row.findViewById(R.id.rowSlider);
+        slider.setValue(initialPct);
+        value.setText(initialPct + "%");
+        slider.addOnChangeListener((s, v, fromUser) -> {
+            int pct = Math.round(v);
+            value.setText(pct + "%");
+            set.accept(pct);
+            applyLook();
+        });
+        slider.addOnSliderTouchListener(new Slider.OnSliderTouchListener() {
+            @Override public void onStartTrackingTouch(Slider s) { }
+            @Override public void onStopTrackingTouch(Slider s) { saveSettings(); }
+        });
+        parent.addView(row);
+    }
+
+    private void applyLook() {
+        renderer.setLook(lutUi - 1, lutPct / 100f, clarityPct / 100f, vibrancePct / 100f,
+                aaPct / 100f, ditherPct / 100f, detailPct / 100f);
     }
 
     private void syncSettingsUi() {
@@ -580,6 +636,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private void applySettingsToRenderer() {
         renderer.setMode(modeIndex);
         renderer.setSharpness(sharpPct / 100f);
+        applyLook();
         renderer.setInterpolation(interpOn);
     }
 
@@ -591,6 +648,13 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         interpOn = prefs.getBoolean("interp", false);
         aspectMode = Math.max(0, Math.min(2, prefs.getInt("aspect", 0)));
         speedIndex = Math.max(0, Math.min(SPEEDS.length - 1, prefs.getInt("speed", 2)));
+        lutUi = Math.max(0, Math.min(LUT_LABELS.length - 1, prefs.getInt("lut", 0)));
+        lutPct = prefs.getInt("lutPct", 100);
+        clarityPct = prefs.getInt("clarityPct", 0);
+        vibrancePct = prefs.getInt("vibrancePct", 0);
+        aaPct = prefs.getInt("aaPct", 0);
+        ditherPct = prefs.getInt("ditherPct", 0);
+        detailPct = prefs.getInt("detailPct", 0);
     }
 
     private void saveSettings() {
@@ -601,6 +665,13 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .putBoolean("interp", interpOn)
                 .putInt("aspect", aspectMode)
                 .putInt("speed", speedIndex)
+                .putInt("lut", lutUi)
+                .putInt("lutPct", lutPct)
+                .putInt("clarityPct", clarityPct)
+                .putInt("vibrancePct", vibrancePct)
+                .putInt("aaPct", aaPct)
+                .putInt("ditherPct", ditherPct)
+                .putInt("detailPct", detailPct)
                 .apply();
     }
 
