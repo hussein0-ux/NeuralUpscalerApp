@@ -40,6 +40,30 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     private static final String OES_VERT = "attribute vec2 aPos;\nattribute vec2 aUv;\nuniform mat4 uTexMat;\nvarying vec2 vUv;\nvoid main() {\n  gl_Position = vec4(aPos, 0.0, 1.0);\n  vUv = (uTexMat * vec4(aUv, 0.0, 1.0)).xy;\n}";
     private static final String OES_FRAG = "#extension GL_OES_EGL_image_external : require\nprecision mediump float;\nvarying vec2 vUv;\nuniform samplerExternalOES uTex;\nvoid main() { gl_FragColor = texture2D(uTex, vUv); }";
+    /**
+     * OES copy with an edge-preserving denoise (12-tap bilateral on luma) for compression noise and mottling in the decoded frame.
+     * Runs before every upscaler, so GSR, neural and the optical flow all see the cleaned frame. Same maths as DenoiseMathTest.
+     */
+    private static final String OES_DENOISE_FRAG = "#extension GL_OES_EGL_image_external : require\n"
+            + "precision highp float;\nvarying vec2 vUv;\nuniform samplerExternalOES uTex;\nuniform vec2 uTexel;\nuniform float uStrength;\n"
+            + "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+            + "void tap(vec2 o, float ws, float lc, float k, inout vec3 acc, inout float wsum) {\n"
+            + "  vec3 t = texture2D(uTex, vUv + o * uTexel).rgb;\n"
+            + "  float d = luma(t) - lc;\n"
+            + "  float w = ws * exp(d * d * k);\n"
+            + "  acc += t * w; wsum += w;\n}\n"
+            + "void main() {\n"
+            + "  vec3 c = texture2D(uTex, vUv).rgb;\n"
+            + "  float lc = luma(c);\n"
+            + "  float sigma = 0.02 + 0.10 * uStrength;\n"
+            + "  float k = -1.0 / (2.0 * sigma * sigma);\n"
+            + "  vec3 acc = c; float wsum = 1.0;\n"
+            + "  tap(vec2(-1.0,-1.0), 0.7, lc, k, acc, wsum); tap(vec2(0.0,-1.0), 1.0, lc, k, acc, wsum); tap(vec2(1.0,-1.0), 0.7, lc, k, acc, wsum);\n"
+            + "  tap(vec2(-1.0, 0.0), 1.0, lc, k, acc, wsum); tap(vec2(1.0, 0.0), 1.0, lc, k, acc, wsum);\n"
+            + "  tap(vec2(-1.0, 1.0), 0.7, lc, k, acc, wsum); tap(vec2(0.0, 1.0), 1.0, lc, k, acc, wsum); tap(vec2(1.0, 1.0), 0.7, lc, k, acc, wsum);\n"
+            + "  tap(vec2(-2.0, 0.0), 0.5, lc, k, acc, wsum); tap(vec2(2.0, 0.0), 0.5, lc, k, acc, wsum);\n"
+            + "  tap(vec2(0.0,-2.0), 0.5, lc, k, acc, wsum); tap(vec2(0.0, 2.0), 0.5, lc, k, acc, wsum);\n"
+            + "  gl_FragColor = vec4(mix(c, acc / wsum, min(1.0, uStrength * 1.5)), 1.0);\n}\n";
     private static final String UP_VERT_BODY = "layout(location = 0) in vec2 aPos;\nlayout(location = 1) in vec2 aUv;\nout highp vec4 in_TEXCOORD0;\nvoid main() {\n  gl_Position = vec4(aPos, 0.0, 1.0);\n  in_TEXCOORD0 = vec4(aUv, 0.0, 0.0);\n}";
     private static final String CUBIC_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D ps0;\nuniform vec4 ViewportInfo;\nuniform vec2 uOutStep;\nuniform int uMode;\nuniform float uSharp;\nuniform vec2 uAff;\nuniform int uPlanar;\nuniform int uSigned;\nuniform int uFlipY;\nout vec4 outColor;\nvec3 fetch(vec2 p) { vec3 v; if (uPlanar != 0) { float ih = ViewportInfo.y; float y = clamp(p.y, 0.5 * ih, 1.0 - 0.5 * ih); v = vec3(textureLod(ps0, vec2(p.x, y / 3.0), 0.0).r, textureLod(ps0, vec2(p.x, (y + 1.0) / 3.0), 0.0).r, textureLod(ps0, vec2(p.x, (y + 2.0) / 3.0), 0.0).r); } else { v = textureLod(ps0, p, 0.0).rgb; } if (uSigned != 0) v = (v * 127.0 + 128.0) / 255.0; if (uAff.x != 0.0) v = v * uAff.x + uAff.y; return v; }\nvec3 bicubic(vec2 uv) {\n  vec2 texSize = ViewportInfo.zw;\n  vec2 pos = uv * texSize;\n  vec2 center = floor(pos - 0.5) + 0.5;\n  vec2 f = pos - center;\n  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n  vec2 w3 = f * f * (-0.5 + 0.5 * f);\n  vec2 w12 = w1 + w2;\n  vec2 off = w2 / w12;\n  vec2 t0 = (center - 1.0) / texSize;\n  vec2 t3 = (center + 2.0) / texSize;\n  vec2 t12 = (center + off) / texSize;\n  vec3 r = vec3(0.0);\n  r += fetch(vec2(t0.x, t0.y)) * (w0.x * w0.y);\n  r += fetch(vec2(t12.x, t0.y)) * (w12.x * w0.y);\n  r += fetch(vec2(t3.x, t0.y)) * (w3.x * w0.y);\n  r += fetch(vec2(t0.x, t12.y)) * (w0.x * w12.y);\n  r += fetch(vec2(t12.x, t12.y)) * (w12.x * w12.y);\n  r += fetch(vec2(t3.x, t12.y)) * (w3.x * w12.y);\n  r += fetch(vec2(t0.x, t3.y)) * (w0.x * w3.y);\n  r += fetch(vec2(t12.x, t3.y)) * (w12.x * w3.y);\n  r += fetch(vec2(t3.x, t3.y)) * (w3.x * w3.y);\n  return clamp(r, 0.0, 1.0);\n}\nvoid main() {\n  vec2 uv = in_TEXCOORD0.xy;\n  if (uFlipY != 0) uv.y = 1.0 - uv.y;\n  if (uMode == 0) { outColor = vec4(fetch(uv), 1.0); return; }\n  vec3 c = bicubic(uv);\n  if (uSharp > 0.001) {\n    vec3 a = fetch(uv - vec2(uOutStep.x, 0.0));\n    vec3 b = fetch(uv + vec2(uOutStep.x, 0.0));\n    vec3 d = fetch(uv - vec2(0.0, uOutStep.y));\n    vec3 e = fetch(uv + vec2(0.0, uOutStep.y));\n    vec3 avg = (a + b + d + e) * 0.25;\n    vec3 mn = min(min(a, b), min(d, e));\n    vec3 mx = max(max(a, b), max(d, e));\n    vec3 s = c + uSharp * (c - avg);\n    s = clamp(s, min(mn, c) - 0.06, max(mx, c) + 0.06);\n    c = clamp(s, 0.0, 1.0);\n  }\n  outColor = vec4(c, 1.0);\n}";
 
@@ -78,7 +102,8 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     // Look pass (LUT, clarity, vibrance on the finished frame) and GSR source cleanup (AA, dither, detail). All off by default.
     private volatile int lutIdx = -1;
     private volatile float lutAmt = 1f, clarity, vibrance, aaAmt, ditherAmt, detailAmt;
-    private int progLook, progClean;
+    private volatile float denoiseAmt;
+    private int progLook, progClean, progOesDn;
     private int lookFbo, lookTex, lookW, lookH, cleanFbo, cleanTex, cleanW, cleanH;
     private int lutTex, lutSize, loadedLut = -2; // -2 = nothing loaded yet
     private boolean lookActive;
@@ -88,7 +113,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private int fbo, fboTex, fboW, fboH;
     private final int[] ringFbo = new int[2], ringTex = new int[2];
     private int cur, prevIdx;
-    private boolean fboDirty = true;
+    private volatile boolean fboDirty = true; // set from any thread: redo the OES copy even without a new video frame
     private SurfaceTexture surfaceTexture;
     private Surface surface;
     private boolean hasFrame;
@@ -160,9 +185,10 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     public void setSharpness(float s) { sharp = Math.max(0f, Math.min(1f, s)); view.requestRender(); }
     /**
      * Look settings, any thread. [lut] is an index into LUT_ASSETS or -1; the rest are 0..1.
-     * [aa], [dither] and [detail] only apply to GSR output; [lutStrength], [clarity] and [vibrance] apply to every mode.
+     * [aa], [dither] and [detail] only apply to GSR output; [lutStrength], [clarity] and [vibrance] apply to every mode;
+     * [denoise] cleans the decoded frame before any upscaler.
      */
-    public void setLook(int lut, float lutStrength, float clarity, float vibrance, float aa, float dither, float detail) {
+    public void setLook(int lut, float lutStrength, float clarity, float vibrance, float aa, float dither, float detail, float denoise) {
         this.lutIdx = lut < LUT_ASSETS.length ? lut : -1;
         this.lutAmt = clamp01(lutStrength);
         this.clarity = clamp01(clarity);
@@ -170,6 +196,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         this.aaAmt = clamp01(aa);
         this.ditherAmt = clamp01(dither);
         this.detailAmt = clamp01(detail);
+        final float dn = clamp01(denoise);
+        if (dn != this.denoiseAmt) fboDirty = true; // the denoise runs in the OES copy, so a paused frame must be copied again
+        this.denoiseAmt = dn;
         view.requestRender();
     }
     private static float clamp01(float v) { return Math.max(0f, Math.min(1f, v)); }
@@ -218,7 +247,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         srFbo[0] = 0; srFbo[1] = 0; srTexRing[0] = 0; srTexRing[1] = 0; srValid[0] = false; srValid[1] = false; srW = 0; srH = 0;
         interpWasOn = false; havePrev = false; lastShown = -1; prevGray = null; timerGen++;
         progPack = 0; mdlFbo = 0; mdlTex = 0; packFbo = 0; packTex = 0; mdlW = 0; mdlH = 0; rgbTex = 0; rgbTexW = 0; rgbTexH = 0; rgbValid = false;
-        progLook = 0; progClean = 0; lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0;
+        progLook = 0; progClean = 0; progOesDn = 0; lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0;
         lutTex = 0; loadedLut = -2; lookActive = false;
         frameAvailable.set(false);
 
@@ -232,6 +261,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
 
         progOes = build(OES_VERT, OES_FRAG);
+        try { progOesDn = build(OES_VERT, OES_DENOISE_FRAG); } catch (Exception e) { Log.w(TAG, "Denoise shader not available: " + e.getMessage()); }
         progCubic = build("#version 300 es\n" + UP_VERT_BODY, CUBIC_FRAG);
         try {
             progLook = build("#version 300 es\n" + UP_VERT_BODY, readAsset("look.frag"));
@@ -330,11 +360,17 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (newFrame || fboDirty) {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
             GLES20.glViewport(0, 0, fboW, fboH);
-            GLES20.glUseProgram(progOes);
+            final float dn = denoiseAmt;
+            final int po = (dn > 0f && progOesDn != 0) ? progOesDn : progOes;
+            GLES20.glUseProgram(po);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex);
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(progOes, "uTex"), 0);
-            GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(progOes, "uTexMat"), 1, false, texMat, 0);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(po, "uTex"), 0);
+            GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(po, "uTexMat"), 1, false, texMat, 0);
+            if (po == progOesDn) {
+                GLES20.glUniform2f(GLES20.glGetUniformLocation(po, "uTexel"), 1f / fboW, 1f / fboH);
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(po, "uStrength"), dn);
+            }
             drawQuad();
             fboDirty = false;
 

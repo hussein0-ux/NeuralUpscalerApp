@@ -98,7 +98,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private int modeIndex = UpscaleRenderer.MODE_GSR, resIndex = 0, sharpPct = 80, aspectMode = 0, speedIndex = 2;
     // Look settings. lutUi 0 = no LUT, 1.. = LUT_LABELS[lutUi] (index lutUi - 1 in UpscaleRenderer.LUT_ASSETS). Percentages, all off by default.
     private static final String[] LUT_LABELS = {"Off", "HyperReal Rec709", "Punchy Rec709", "Apple Log (clips highlights)", "Punchy Apple Log (clips highlights)"};
-    private int lutUi = 0, lutPct = 100, clarityPct = 0, vibrancePct = 0, aaPct = 0, ditherPct = 0, detailPct = 0;
+    private int lutUi = 0, lutPct = 100, clarityPct = 0, vibrancePct = 0, aaPct = 0, ditherPct = 0, detailPct = 0, denoisePct = 0;
     private boolean fullscreen, scrubbing, syncing, gsrSupported, glInfoShown, sheetShowing, hasMedia;
     private int srcW, srcH;
     private float srcPar = 1f;
@@ -583,6 +583,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             saveSettings();
         });
         LinearLayout rows = findViewById(R.id.lookRows);
+        addLookRow(rows, "Denoise (compression noise, all modes)", denoisePct, v -> denoisePct = v);
         addLookRow(rows, "LUT strength", lutPct, v -> lutPct = v);
         addLookRow(rows, "Clarity", clarityPct, v -> clarityPct = v);
         addLookRow(rows, "Vibrance", vibrancePct, v -> vibrancePct = v);
@@ -613,7 +614,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     private void applyLook() {
         renderer.setLook(lutUi - 1, lutPct / 100f, clarityPct / 100f, vibrancePct / 100f,
-                aaPct / 100f, ditherPct / 100f, detailPct / 100f);
+                aaPct / 100f, ditherPct / 100f, detailPct / 100f, denoisePct / 100f);
     }
 
     private void syncSettingsUi() {
@@ -655,6 +656,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         aaPct = prefs.getInt("aaPct", 0);
         ditherPct = prefs.getInt("ditherPct", 0);
         detailPct = prefs.getInt("detailPct", 0);
+        denoisePct = prefs.getInt("denoisePct", 0);
     }
 
     private void saveSettings() {
@@ -672,6 +674,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .putInt("aaPct", aaPct)
                 .putInt("ditherPct", ditherPct)
                 .putInt("detailPct", detailPct)
+                .putInt("denoisePct", denoisePct)
                 .apply();
     }
 
