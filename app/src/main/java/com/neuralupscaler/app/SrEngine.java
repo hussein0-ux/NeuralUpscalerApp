@@ -63,6 +63,46 @@ final class SrEngine implements AutoCloseable {
         }
     }
 
+    private static boolean isZip(byte[] b) {
+        return b.length > 4 && b[0] == 'P' && b[1] == 'K' && b[2] == 3 && b[3] == 4;
+    }
+
+    /**
+     * Qualcomm AI Hub downloads are .zip files holding the model plus a metadata file, and for ONNX a separate .data file
+     * with the weights. Unpacks into the app cache (old unpacked models are removed) and returns the .onnx or .tflite inside.
+     */
+    private static java.io.File unpackModelZip(Context ctx, byte[] zip) throws Exception {
+        final java.io.File root = new java.io.File(ctx.getCacheDir(), "model_unpacked");
+        deleteTree(root);
+        if (!root.mkdirs()) throw new IllegalStateException("Could not create " + root);
+        final String rootPath = root.getCanonicalPath() + java.io.File.separator;
+        java.io.File found = null;
+        try (java.util.zip.ZipInputStream zin = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(zip))) {
+            java.util.zip.ZipEntry e;
+            byte[] chunk = new byte[1 << 16];
+            while ((e = zin.getNextEntry()) != null) {
+                if (e.isDirectory()) continue;
+                final java.io.File f = new java.io.File(root, e.getName());
+                if (!f.getCanonicalPath().startsWith(rootPath)) continue; // never write outside the cache folder
+                if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                try (java.io.FileOutputStream os = new java.io.FileOutputStream(f)) {
+                    int n;
+                    while ((n = zin.read(chunk)) > 0) os.write(chunk, 0, n);
+                }
+                final String name = f.getName().toLowerCase(Locale.US);
+                if (found == null && (name.endsWith(".onnx") || name.endsWith(".tflite"))) found = f;
+            }
+        }
+        if (found == null) throw new IllegalArgumentException("No .onnx or .tflite model found inside the .zip");
+        return found;
+    }
+
+    private static void deleteTree(java.io.File f) {
+        final java.io.File[] kids = f.listFiles();
+        if (kids != null) for (java.io.File k : kids) deleteTree(k);
+        f.delete();
+    }
+
     private static Interpreter newInterpreter(ByteBuffer model, int threads) {
         Interpreter.Options o = new Interpreter.Options();
         o.setNumThreads(threads);
@@ -76,11 +116,18 @@ final class SrEngine implements AutoCloseable {
      * [useNpu] asks for the Hexagon NPU (LiteRT for TFLite, ONNX Runtime QNN for ONNX).
      */
     SrEngine(Context ctx, Object modelSource, boolean useNpu) throws Exception {
-        final byte[] modelBytes = readModelBytes(ctx, modelSource);
+        byte[] raw = readModelBytes(ctx, modelSource);
+        String onnxPath = null; // set when the model came out of a .zip: its weights file sits beside it and is found by path
+        if (isZip(raw)) {
+            final java.io.File model = unpackModelZip(ctx, raw);
+            raw = java.nio.file.Files.readAllBytes(model.toPath());
+            if (ModelFormat.isOnnx(raw)) onnxPath = model.getAbsolutePath();
+        }
+        final byte[] modelBytes = raw;
         final int zpShift;
 
         if (ModelFormat.isOnnx(modelBytes)) {
-            OrtRunner ort = new OrtRunner(ctx, modelBytes, useNpu);
+            OrtRunner ort = new OrtRunner(ctx, modelBytes, useNpu, onnxPath);
             npu = ort;
             itp = null;
             backend = ort.getBackend();

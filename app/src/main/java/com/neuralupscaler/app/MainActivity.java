@@ -517,7 +517,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         
         ViewGroup settingsContent = (ViewGroup) algoGroup.getParent();
         MaterialButton tfliteBtn = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
-        tfliteBtn.setText("Load custom model for video (.tflite / .onnx)");
+        tfliteBtn.setText("Load custom model for video (.tflite / .onnx / AI Hub .zip)");
         tfliteBtn.setOnClickListener(v -> videoModelPicker.launch("*/*"));
         int index = settingsContent.indexOfChild(algoGroup);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
