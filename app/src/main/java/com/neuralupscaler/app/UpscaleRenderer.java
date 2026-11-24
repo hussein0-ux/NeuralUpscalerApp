@@ -45,8 +45,22 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
      * Runs before every upscaler, so GSR, neural and the optical flow all see the cleaned frame. Same maths as DenoiseMathTest.
      */
     private static final String OES_DENOISE_FRAG = "#extension GL_OES_EGL_image_external : require\n"
-            + "precision highp float;\nvarying vec2 vUv;\nuniform samplerExternalOES uTex;\nuniform sampler2D uHist;\nuniform vec2 uTexel;\nuniform float uStrength;\nuniform float uTemporal;\n"
+            + "precision highp float;\nvarying vec2 vUv;\nuniform samplerExternalOES uTex;\nuniform sampler2D uHist;\nuniform vec2 uTexel;\nuniform float uStrength;\nuniform float uTemporal;\nuniform vec2 uStep;\nuniform float uDeblock;\nuniform float uDbV;\n"
             + "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+            // Deblocking: H.264/MPEG-2 leave a small step across 8x8 block borders. Where the step is small and each side is flat,
+            // move the two pixels either side of the border towards each other (the in-loop deblock rule, with limits scaled by
+            // the slider); real edges (big step or textured sides) are left alone. Same maths as CleanMathTest.
+            + "vec3 T(vec2 o) { return texture2D(uTex, vUv + o * uStep).rgb; }\n"
+            + "vec3 edgeD(vec3 p1, vec3 p0, vec3 q0, vec3 q1, float s) {\n"
+            + "  float alpha = (3.0 + 22.0 * s) / 255.0; float beta = (2.0 + 6.0 * s) / 255.0; float tc = (2.0 + 10.0 * s) / 255.0;\n"
+            + "  if (abs(luma(q0 - p0)) >= alpha || abs(luma(p1 - p0)) >= beta || abs(luma(q1 - q0)) >= beta) return vec3(0.0);\n"
+            + "  return clamp((4.0 * (q0 - p0) + (p1 - q1)) / 8.0, -tc, tc);\n}\n"
+            + "vec3 axisD(vec2 ax, float m, vec3 c, float s) {\n"
+            + "  if (m < 0.5) return -edgeD(T(-2.0 * ax), T(-1.0 * ax), c, T(ax), s);\n"
+            + "  if (m > 6.5) return edgeD(T(-1.0 * ax), c, T(ax), T(2.0 * ax), s);\n"
+            + "  if (m < 1.5) return -0.5 * edgeD(T(-3.0 * ax), T(-2.0 * ax), T(-1.0 * ax), c, s);\n"
+            + "  if (m > 5.5) return 0.5 * edgeD(c, T(ax), T(2.0 * ax), T(3.0 * ax), s);\n"
+            + "  return vec3(0.0);\n}\n"
             + "void tap(vec2 o, float ws, float lc, float k, inout vec3 acc, inout float wsum) {\n"
             + "  vec3 t = texture2D(uTex, vUv + o * uTexel).rgb;\n"
             + "  float d = luma(t) - lc;\n"
@@ -64,6 +78,12 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             + "  tap(vec2(-2.0, 0.0), 0.5, lc, k, acc, wsum); tap(vec2(2.0, 0.0), 0.5, lc, k, acc, wsum);\n"
             + "  tap(vec2(0.0,-2.0), 0.5, lc, k, acc, wsum); tap(vec2(0.0, 2.0), 0.5, lc, k, acc, wsum);\n"
             + "  vec3 s = mix(c, acc / wsum, min(1.0, uStrength * 1.5));\n"
+            + "  if (uDeblock > 0.0) {\n"
+            + "    vec2 p = floor(gl_FragCoord.xy);\n"
+            + "    vec3 d = axisD(vec2(1.0, 0.0), mod(p.x, 8.0), c, uDeblock);\n"
+            + "    if (uDbV > 0.5) d += axisD(vec2(0.0, 1.0), mod(p.y, 8.0), c, uDeblock);\n"
+            + "    s = clamp(s + d, 0.0, 1.0);\n"
+            + "  }\n"
             // Temporal: blend with the previous output where the 5-tap local luma mean has not moved (static noise averages out);
             // moving areas and scene cuts differ a lot, the weight falls to ~0 and the frame passes through. Same maths as TemporalMathTest.
             + "  if (uTemporal > 0.0) {\n"
@@ -113,7 +133,15 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             "hyperreal_applelog_33.cube", "hyperreal_punchy_applelog_33.cube"};
 
     // Look pass (LUT, clarity, vibrance on the finished frame) and GSR source cleanup (AA, dither, detail). All off by default.
-    private volatile int lutIdx = -1;
+    /** A colour LUT: key "asset:name.cube" (bundled) or "file:/absolute/path.cube" (imported), null = none. */
+    private static final class LutSlot { String key; int tex; int size; }
+    private final LutSlot lutA = new LutSlot(), lutB = new LutSlot();
+    private volatile String lutKeyA, lutKeyB;
+    private volatile float lutBlend;       // 0 = only LUT A, 1 = only LUT B
+    private volatile boolean lutTetra;     // tetrahedral instead of trilinear interpolation
+    private volatile float saturation = 1f, luminance = 0f; // 1 = unchanged; luminance in stops, 0 = unchanged
+    private volatile float splitPos = -1f; // A/B split: x fraction of the screen where the graded side ends, <0 = off
+    private volatile float deblockAmt;
     private volatile float lutAmt = 1f, clarity, vibrance, aaAmt, ditherAmt, detailAmt;
     private volatile float denoiseAmt, grainAmt, debandAmt, temporalAmt;
     private volatile boolean compare; // true = show the video without denoise, cleanup or look (hold-to-compare)
@@ -122,7 +150,6 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private int lookFrame;
     private int progLook, progClean, progOesDn;
     private int lookFbo, lookTex, lookW, lookH, cleanFbo, cleanTex, cleanW, cleanH;
-    private int lutTex, lutSize, loadedLut = -2; // -2 = nothing loaded yet
     private boolean lookActive;
 
     private int oesTex;
@@ -201,12 +228,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     public void setMode(int m) { mode = m; view.requestRender(); }
     public void setSharpness(float s) { sharp = Math.max(0f, Math.min(1f, s)); view.requestRender(); }
     /**
-     * Look settings, any thread. [lut] is an index into LUT_ASSETS or -1; the rest are 0..1.
+     * Look settings, any thread, all 0..1. [lutStrength] scales whichever LUT is chosen (see setLut).
      * [aa], [dither] and [detail] only apply to GSR output; [lutStrength], [clarity] and [vibrance] apply to every mode;
      * [denoise] cleans the decoded frame before any upscaler; [grain] adds fine animated film grain after everything else.
      */
-    public void setLook(int lut, float lutStrength, float clarity, float vibrance, float aa, float dither, float detail, float denoise, float grain) {
-        this.lutIdx = lut < LUT_ASSETS.length ? lut : -1;
+    public void setLook(float lutStrength, float clarity, float vibrance, float aa, float dither, float detail, float denoise, float grain) {
         this.lutAmt = clamp01(lutStrength);
         this.clarity = clamp01(clarity);
         this.vibrance = clamp01(vibrance);
@@ -221,13 +247,43 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     }
     /**
      * [deband] smooths gradient steps and dithers the output (look pass, all modes); [temporal] blends static areas with the
-     * previous frame to remove compression noise (OES copy, all modes). Any thread, 0..1, 0 = off.
+     * previous frame to remove compression noise, and [deblock] softens 8x8 block borders (both in the OES copy, all modes).
+     * Any thread, 0..1, 0 = off.
      */
-    public void setClean(float deband, float temporal) {
+    public void setClean(float deband, float temporal, float deblock) {
+        final float db = clamp01(deblock);
+        if (db != this.deblockAmt) fboDirty = true; // the deblock runs in the OES copy
+        this.deblockAmt = db;
         this.debandAmt = clamp01(deband);
         final float tn = clamp01(temporal);
         if (tn != this.temporalAmt) fboDirty = true;
         this.temporalAmt = tn;
+        view.requestRender();
+    }
+
+    /**
+     * Colour LUTs, any thread. Keys: "asset:name.cube" or "file:/path.cube", null = none. With two LUTs, [blend] 0 shows
+     * only A and 1 only B. [tetrahedral] picks the interpolation (sharper hue lines, a little more GPU work than trilinear).
+     */
+    public void setLut(String keyA, String keyB, float blend, boolean tetrahedral) {
+        if (keyA == null && keyB != null) { keyA = keyB; keyB = null; } // B alone is just A
+        this.lutKeyA = keyA;
+        this.lutKeyB = keyB;
+        this.lutBlend = clamp01(blend);
+        this.lutTetra = tetrahedral;
+        view.requestRender();
+    }
+
+    /** Grade controls that work with or without a LUT: [saturation] 1 = unchanged (0 = grey, 2 = double); [luminanceStops] 0 = unchanged. */
+    public void setGrade(float saturation, float luminanceStops) {
+        this.saturation = Math.max(0f, Math.min(2f, saturation));
+        this.luminance = Math.max(-1f, Math.min(1f, luminanceStops));
+        view.requestRender();
+    }
+
+    /** Real-time A/B: the left [pos] of the screen shows the frame before the look pass, the right the graded frame. <0 = off. */
+    public void setSplit(float pos) {
+        this.splitPos = pos < 0f ? -1f : clamp01(pos);
         view.requestRender();
     }
 
@@ -285,7 +341,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         interpWasOn = false; havePrev = false; lastShown = -1; prevGray = null; timerGen++;
         progPack = 0; mdlFbo = 0; mdlTex = 0; packFbo = 0; packTex = 0; mdlW = 0; mdlH = 0; rgbTex = 0; rgbTexW = 0; rgbTexH = 0; rgbValid = false;
         progLook = 0; progClean = 0; progOesDn = 0; lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0;
-        lutTex = 0; loadedLut = -2; lookActive = false;
+        lutA.key = null; lutA.tex = 0; lutA.size = 0; lutB.key = null; lutB.tex = 0; lutB.size = 0; lookActive = false;
         histFbo = 0; histTex = 0; histW = 0; histH = 0; histValid = false; histGap = false;
         frameAvailable.set(false);
 
@@ -401,9 +457,10 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glViewport(0, 0, fboW, fboH);
             final boolean cmp = compare;
             final float dn = cmp ? 0f : denoiseAmt;
+            final float db = cmp ? 0f : deblockAmt;
             final boolean temporal = !cmp && temporalAmt > 0f && progOesDn != 0 && ensureHist();
             if (!temporal || histGap) histValid = false; // start again from this frame
-            final int po = ((dn > 0f || temporal) && progOesDn != 0) ? progOesDn : progOes;
+            final int po = ((dn > 0f || temporal || db > 0f) && progOesDn != 0) ? progOesDn : progOes;
             GLES20.glUseProgram(po);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex);
@@ -412,6 +469,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             if (po == progOesDn) {
                 GLES20.glUniform2f(GLES20.glGetUniformLocation(po, "uTexel"), 1f / fboW, 1f / fboH);
                 GLES20.glUniform1f(GLES20.glGetUniformLocation(po, "uStrength"), dn);
+                // A step of +1 in vUv.y moves one row up in the frame buffer only if the transform below says so (the quad flips v;
+                // the decoder's transform usually flips it again), so the deblock gets a signed step to tell "above" from "below".
+                GLES20.glUniform2f(GLES20.glGetUniformLocation(po, "uStep"), (texMat[0] >= 0f ? 1f : -1f) / fboW, (texMat[5] < 0f ? 1f : -1f) / fboH);
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(po, "uDeblock"), db);
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(po, "uDbV"), fboH % 8 == 0 ? 1f : 0f); // the vertical grid is only known to line up when the height is a multiple of 8
                 // A paused re-copy (no new frame) must not blend with its own earlier output, or a slider change would barely show.
                 GLES20.glUniform1f(GLES20.glGetUniformLocation(po, "uTemporal"), temporal && histValid && newFrame ? temporalAmt : 0f);
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
@@ -503,7 +565,8 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     // beginScreen() just binds the screen and endScreen() does nothing.
     // ---------------------------------------------------------------------------------------------------
     private boolean lookWanted() {
-        return progLook != 0 && !compare && ((lutIdx >= 0 && lutAmt > 0f) || clarity > 0f || vibrance > 0f || grainAmt > 0f || debandAmt > 0f);
+        return progLook != 0 && !compare && ((lutKeyA != null && lutAmt > 0f) || clarity > 0f || vibrance > 0f || grainAmt > 0f || debandAmt > 0f
+                || saturation != 1f || luminance != 0f || splitPos >= 0f);
     }
 
     private void beginScreen() {
@@ -515,18 +578,22 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private void endScreen() {
         if (!lookActive) return;
         lookActive = false;
-        final int lut = lutIdx;
-        if (lut != loadedLut) loadLutTexture(lut);
-        final boolean useLut = lut >= 0 && lutTex != 0 && lutAmt > 0f;
+        syncLut(lutA, lutKeyA, GLES20.GL_TEXTURE3);
+        syncLut(lutB, lutKeyB, GLES20.GL_TEXTURE4);
+        final boolean useLut = lutA.tex != 0 && lutAmt > 0f;
+        final boolean useB = useLut && lutB.tex != 0 && lutBlend > 0f;
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
         GLES20.glViewport(0, 0, surfW, surfH);
         GLES20.glUseProgram(progLook);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE3);
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, useLut ? lutTex : 0);
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, useLut ? lutA.tex : 0);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE4);
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, useB ? lutB.tex : 0);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lookTex);
         GLES20.glUniform1i(GLES20.glGetUniformLocation(progLook, "ps0"), 0);
         GLES20.glUniform1i(GLES20.glGetUniformLocation(progLook, "uLut"), 3);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progLook, "uLutB"), 4);
         GLES20.glUniform2f(GLES20.glGetUniformLocation(progLook, "uRes"), surfW, surfH);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uClarity"), clarity);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uVibrance"), vibrance);
@@ -538,7 +605,16 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         lookFrame = (lookFrame + 1) & 63;
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uFrame"), lookFrame);
         // LUT texel centres: col * (N-1)/N + 0.5/N
-        GLES20.glUniform2f(GLES20.glGetUniformLocation(progLook, "uLutMap"), lutSize > 0 ? (lutSize - 1f) / lutSize : 1f, lutSize > 0 ? 0.5f / lutSize : 0f);
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(progLook, "uLutMap"), lutA.size > 0 ? (lutA.size - 1f) / lutA.size : 1f, lutA.size > 0 ? 0.5f / lutA.size : 0f);
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(progLook, "uLutMapB"), lutB.size > 0 ? (lutB.size - 1f) / lutB.size : 1f, lutB.size > 0 ? 0.5f / lutB.size : 0f);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uLutSizeA"), lutA.size);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uLutSizeB"), lutB.size);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uHasB"), useB ? 1f : 0f);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uBlend"), lutBlend);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uTetra"), lutTetra ? 1f : 0f);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uSat"), saturation);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uLum"), luminance);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uSplit"), splitPos);
         drawQuad();
     }
 
@@ -580,21 +656,24 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         }
     }
 
-    /** Uploads the chosen .cube as a 3D texture on unit 3. idx -1 = none. */
-    private void loadLutTexture(int idx) {
-        loadedLut = idx;
-        if (lutTex != 0) { GLES20.glDeleteTextures(1, new int[]{lutTex}, 0); lutTex = 0; }
-        lutSize = 0;
-        if (idx < 0) return;
+    /** Makes [slot] hold the LUT named by [want] (null = none), uploading it as a 3D texture on [unit] when it changed. */
+    private void syncLut(LutSlot slot, String want, int unit) {
+        if (java.util.Objects.equals(slot.key, want)) return;
+        slot.key = want; // set first, so a LUT that fails to load is not retried every frame
+        if (slot.tex != 0) { GLES20.glDeleteTextures(1, new int[]{slot.tex}, 0); slot.tex = 0; }
+        slot.size = 0;
+        if (want == null) return;
         try {
-            CubeLut lut = CubeLutKt.parseCube(readAsset(LUT_ASSETS[idx]));
+            final String text = want.startsWith("asset:") ? readAsset(want.substring(6))
+                    : new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(want.substring(5))), StandardCharsets.UTF_8);
+            CubeLut lut = CubeLutKt.parseCube(text);
             float[] rgb = lut.getRgb();
             FloatBuffer data = ByteBuffer.allocateDirect(rgb.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
             data.put(rgb).position(0);
             int[] id = new int[1];
             GLES20.glGetError(); // clear any error left by earlier code, so only this upload is judged below
             GLES20.glGenTextures(1, id, 0);
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE3);
+            GLES20.glActiveTexture(unit);
             GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, id[0]);
             GLES30.glTexImage3D(GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB16F, lut.getSize(), lut.getSize(), lut.getSize(), 0,
                     GLES30.GL_RGB, GLES30.GL_FLOAT, data);
@@ -604,11 +683,12 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             if (GLES20.glGetError() != GLES20.GL_NO_ERROR) throw new IllegalStateException("GL error while uploading the LUT");
-            lutTex = id[0];
-            lutSize = lut.getSize();
+            slot.tex = id[0];
+            slot.size = lut.getSize();
         } catch (Throwable t) {
-            Log.e(TAG, "LUT not available, colour grade skipped", t);
-            lutTex = 0;
+            Log.e(TAG, "LUT not available, colour grade skipped: " + want, t);
+            slot.tex = 0;
+            slot.size = 0;
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         }
     }
