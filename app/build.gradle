@@ -1,0 +1,57 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'com.neuralupscaler.app'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.neuralupscaler.app"
+        minSdk 31 // LiteRT NPU needs API 31+
+        targetSdk 34
+        versionCode 3
+        versionName "3.1"
+        ndk { abiFilters 'arm64-v8a' } // NPU runtime is arm64 only
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true // needed by Qualcomm NPU runtime libs
+            // LiteRT and ONNX Runtime both ship Qualcomm QNN libraries; keep one copy of each instead of failing the merge.
+            pickFirsts.add('**/libQnn*.so')
+            pickFirsts.add('**/libc++_shared.so')
+        }
+    }
+
+    buildTypes {
+        release { minifyEnabled false }
+    }
+    androidResources { noCompress 'tflite' }
+    kotlinOptions { jvmTarget = '17' }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    implementation 'com.google.ai.edge.litert:litert:2.3.0'      // Interpreter + CompiledModel
+    implementation 'com.google.ai.edge.litert:litert-gpu:2.3.0'  // GPU accelerator (also the NPU fallback)
+    implementation 'com.google.ai.edge.litert:litert-npu-runtime-qualcomm:2.3.0' // Qualcomm NPU dispatch + compiler plugin
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android-qnn:1.27.0' // .onnx models on the Hexagon NPU (QNN execution provider)
+    implementation 'org.opencv:opencv:4.9.0'                       // DIS optical flow for frame interpolation
+    implementation 'androidx.media3:media3-exoplayer:1.4.1'
+    implementation 'androidx.media3:media3-exoplayer-hls:1.4.1'
+    implementation 'androidx.media3:media3-common:1.4.1'
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'com.google.android.material:material:1.12.0'
+    implementation 'com.google.guava:guava:33.0.0-android'
+}
+
+tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+    compilerOptions {
+        freeCompilerArgs.add("-Xskip-metadata-version-check")
+    }
+}
