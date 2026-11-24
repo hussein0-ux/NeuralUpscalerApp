@@ -86,7 +86,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private TextView subtitleText, seekHint, titleText, posText, durText, pipelineInfo, sharpLabel;
     private CircularProgressIndicator spinner;
     private Slider seekSlider, sharpSlider;
-    private MaterialButton playPauseBtn, settingsBtn, speedBtn, aspectBtn, ccBtn, fsBtn, audioBtn, subsBtn;
+    private MaterialButton playPauseBtn, settingsBtn, speedBtn, aspectBtn, ccBtn, fsBtn, audioBtn, subsBtn, compareBtn;
     private MaterialButtonToggleGroup algoGroup;
     private MaterialButton algoGsrBtn;
     private ChipGroup resGroup, speedGroup, lutGroup;
@@ -98,19 +98,24 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private int modeIndex = UpscaleRenderer.MODE_GSR, resIndex = 0, sharpPct = 80, aspectMode = 0, speedIndex = 2;
     // Look settings. lutUi 0 = no LUT, 1.. = LUT_LABELS[lutUi] (index lutUi - 1 in UpscaleRenderer.LUT_ASSETS). Percentages, all off by default.
     /**
-     * Look presets: {denoise, LUT strength, clarity, vibrance, edge AA, dither, detail, grain, upscale sharpness}, LUT chip index.
-     * Order matches the rows added in setupLookSettings().
+     * Look presets: {denoise, temporal denoise, LUT strength, clarity, vibrance, edge AA, dither, detail, grain, deband, upscale sharpness}.
+     * Order matches the rows added in setupLookSettings(); the last value is the sharpness slider, not a look row.
      */
     private static final String[] PRESET_NAMES = {"Live action", "Animation", "Heavy compression", "Reset"};
     private static final int[][] PRESET_VALUES = {
-            {35, 100, 20, 10, 40, 0, 0, 20, 50},
-            {0, 100, 0, 10, 40, 30, 30, 0, 50},
-            {60, 100, 10, 0, 40, 30, 0, 30, 50},
-            {0, 100, 0, 0, 0, 0, 0, 0, 80},
+            {25, 50, 100, 20, 10, 40, 0, 0, 20, 40, 50},
+            {0, 0, 100, 0, 10, 40, 30, 30, 0, 50, 50},
+            {45, 60, 100, 10, 0, 40, 30, 0, 30, 60, 50},
+            {0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 80},
     };
+    private static final int PRESET_LIVE = 0, PRESET_HEAVY = 2;
+    /** Below this many bits per pixel per frame (bitrate / (width * height * fps)) a video counts as heavily compressed. Untested starting point. */
+    private static final float HEAVY_BPP = 0.15f;
+    private boolean autoPreset;
+    private Object autoPresetDone; // the media item the auto preset already ran for
     private final List<Slider> lookSliders = new ArrayList<>();
     private static final String[] LUT_LABELS = {"Off", "HyperReal Rec709", "Punchy Rec709", "Apple Log (clips highlights)", "Punchy Apple Log (clips highlights)"};
-    private int lutUi = 0, lutPct = 100, clarityPct = 0, vibrancePct = 0, aaPct = 0, ditherPct = 0, detailPct = 0, denoisePct = 0, grainPct = 0;
+    private int lutUi = 0, lutPct = 100, clarityPct = 0, vibrancePct = 0, aaPct = 0, ditherPct = 0, detailPct = 0, denoisePct = 0, grainPct = 0, debandPct = 0, temporalPct = 0;
     private boolean fullscreen, scrubbing, syncing, gsrSupported, glInfoShown, sheetShowing, hasMedia;
     private int srcW, srcH;
     private float srcPar = 1f;
@@ -319,6 +324,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         aspectBtn = findViewById(R.id.aspectBtn);
         ccBtn = findViewById(R.id.ccBtn);
         fsBtn = findViewById(R.id.fsBtn);
+        compareBtn = findViewById(R.id.compareBtn);
         audioBtn = findViewById(R.id.audioBtn);
         subsBtn = findViewById(R.id.subsBtn);
         algoGroup = findViewById(R.id.algoGroup);
@@ -360,6 +366,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 srcPar = vs.pixelWidthHeightRatio > 0 ? vs.pixelWidthHeightRatio : 1f;
                 renderer.setSourceSize(srcW, srcH);
                 applyLayoutMode();
+                maybeAutoPreset();
+                hintFrameRate();
             }
 
             @Override
@@ -383,6 +391,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 boolean on = tracks.isTypeSelected(C.TRACK_TYPE_TEXT);
                 ccBtn.setTextColor(on ? 0xFF4DE1F5 : 0xFFFFFFFF);
                 if (!on) subtitleText.setVisibility(View.GONE);
+                maybeAutoPreset();
+                hintFrameRate();
             }
 
             @Override
@@ -411,6 +421,22 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             scheduleHide();
         });
         ccBtn.setOnClickListener(v -> showTrackDialog(C.TRACK_TYPE_TEXT));
+        // Hold to see the video without denoise, cleanup or look (the upscaler stays on); release for the enhanced picture.
+        compareBtn.setOnTouchListener((v, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    handler.removeCallbacks(hideControls);
+                    renderer.setCompare(true);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    renderer.setCompare(false);
+                    scheduleHide();
+                    return true;
+                default:
+                    return true;
+            }
+        });
         fsBtn.setOnClickListener(v -> toggleFullscreen());
         settingsBtn.setOnClickListener(v -> showSettingsSheet());
         settingsScroll.findViewById(R.id.neuralLabBtn).setOnClickListener(v -> startActivity(new Intent(this, NeuralLabActivity.class)));
@@ -509,6 +535,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             interpOn = on;
             renderer.setInterpolation(on);
             saveSettings();
+            hintFrameRate();
             if (on) interpInfoTv.postDelayed(new Runnable() {
                 @Override public void run() {
                     if (!interpOn) return;
@@ -596,6 +623,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         });
         LinearLayout rows = findViewById(R.id.lookRows);
         addLookRow(rows, "Denoise (compression noise, all modes)", denoisePct, v -> denoisePct = v);
+        addLookRow(rows, "Temporal denoise (static areas, blends with last frame)", temporalPct, v -> temporalPct = v);
         addLookRow(rows, "LUT strength", lutPct, v -> lutPct = v);
         addLookRow(rows, "Clarity", clarityPct, v -> clarityPct = v);
         addLookRow(rows, "Vibrance", vibrancePct, v -> vibrancePct = v);
@@ -603,6 +631,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         addLookRow(rows, "Dither / fence cleanup (GSR only)", ditherPct, v -> ditherPct = v);
         addLookRow(rows, "Small-detail sharpen (GSR only)", detailPct, v -> detailPct = v);
         addLookRow(rows, "Grain (keeps skin from looking plastic)", grainPct, v -> grainPct = v);
+        addLookRow(rows, "Deband + dither (smooths dark gradient steps)", debandPct, v -> debandPct = v);
         setupPresets();
     }
 
@@ -631,23 +660,74 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private void setupPresets() {
         LinearLayout row = findViewById(R.id.presetRow);
         for (int p = 0; p < PRESET_NAMES.length; p++) {
-            final int[] v = PRESET_VALUES[p];
+            final int preset = p;
             Chip chip = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, row, false);
             chip.setText(PRESET_NAMES[p]);
             chip.setCheckable(false);
-            chip.setOnClickListener(c -> {
-                for (int i = 0; i < lookSliders.size(); i++) lookSliders.get(i).setValue(v[i]);
-                sharpSlider.setValue(v[8]);
-                lutGroup.check(lutIds.get(0)); // presets never use a colour grade
-                saveSettings();
-            });
+            chip.setOnClickListener(c -> applyPreset(preset));
             row.addView(chip);
+        }
+        // Optional: pick Live action or Heavy compression by itself when a video starts (see maybeAutoPreset).
+        Chip auto = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, row, false);
+        auto.setText("Auto by quality");
+        auto.setCheckable(true);
+        auto.setChecked(autoPreset);
+        auto.setOnCheckedChangeListener((b, on) -> {
+            autoPreset = on;
+            autoPresetDone = null;
+            saveSettings();
+            if (on) maybeAutoPreset();
+        });
+        row.addView(auto);
+    }
+
+    private void applyPreset(int p) {
+        final int[] v = PRESET_VALUES[p];
+        for (int i = 0; i < lookSliders.size(); i++) lookSliders.get(i).setValue(v[i]);
+        sharpSlider.setValue(v[lookSliders.size()]);
+        lutGroup.check(lutIds.get(0)); // presets never use a colour grade
+        saveSettings();
+    }
+
+    /**
+     * Auto preset: bits per pixel per frame = bitrate / (width * height * fps). Heavily compressed video (low bpp) gets
+     * Heavy compression, anything else Live action. Runs once per video, only when "Auto by quality" is on and the
+     * player knows the bitrate. Animation can't be told apart from this number, so it stays a manual choice.
+     */
+    private void maybeAutoPreset() {
+        if (!autoPreset || player == null) return;
+        final Object item = player.getCurrentMediaItem();
+        final Format f = player.getVideoFormat();
+        if (item == null || item == autoPresetDone || f == null) return;
+        final int bitrate = f.averageBitrate != Format.NO_VALUE ? f.averageBitrate : f.bitrate;
+        final int w = f.width > 0 ? f.width : srcW, h = f.height > 0 ? f.height : srcH;
+        if (bitrate <= 0 || w <= 0 || h <= 0) return; // not known yet; the next track change tries again
+        final float bpp = bitrate / (w * (float) h * (f.frameRate > 0 ? f.frameRate : 30f));
+        autoPresetDone = item;
+        final int p = bpp < HEAVY_BPP ? PRESET_HEAVY : PRESET_LIVE;
+        applyPreset(p);
+        Toast.makeText(this, String.format(java.util.Locale.US, "Auto: %s (%.2f bits/pixel)", PRESET_NAMES[p], bpp), Toast.LENGTH_SHORT).show();
+    }
+
+    /** Tells the display the video's frame rate so it can pick a matching refresh rate (24 fps film judders at 60 Hz). */
+    private void hintFrameRate() {
+        final Format f = player != null ? player.getVideoFormat() : null;
+        if (f == null || f.frameRate <= 0) return;
+        final Surface s = glView.getHolder().getSurface();
+        if (s == null || !s.isValid()) return;
+        try {
+            // Interpolation doubles the presented rate; a seamless-only switch avoids a black flash when the panel changes mode.
+            final float rate = interpOn && f.frameRate < 30f ? f.frameRate * 2f : f.frameRate;
+            s.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        } catch (RuntimeException e) {
+            // the hint is optional
         }
     }
 
     private void applyLook() {
         renderer.setLook(lutUi - 1, lutPct / 100f, clarityPct / 100f, vibrancePct / 100f,
                 aaPct / 100f, ditherPct / 100f, detailPct / 100f, denoisePct / 100f, grainPct / 100f);
+        renderer.setClean(debandPct / 100f, temporalPct / 100f);
     }
 
     private void syncSettingsUi() {
@@ -691,6 +771,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         detailPct = prefs.getInt("detailPct", 0);
         denoisePct = prefs.getInt("denoisePct", 0);
         grainPct = prefs.getInt("grainPct", 0);
+        debandPct = prefs.getInt("debandPct", 0);
+        temporalPct = prefs.getInt("temporalPct", 0);
+        autoPreset = prefs.getBoolean("autoPreset", false);
     }
 
     private void saveSettings() {
@@ -710,6 +793,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .putInt("detailPct", detailPct)
                 .putInt("denoisePct", denoisePct)
                 .putInt("grainPct", grainPct)
+                .putInt("debandPct", debandPct)
+                .putInt("temporalPct", temporalPct)
+                .putBoolean("autoPreset", autoPreset)
                 .apply();
     }
 

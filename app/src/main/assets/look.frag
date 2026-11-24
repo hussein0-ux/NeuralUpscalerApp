@@ -11,6 +11,8 @@ uniform float uLutAmt;   // 0 = off, 1 = full LUT
 uniform vec2 uLutMap;    // col * x + y maps 0..1 onto the LUT's texel centres
 uniform float uGrain;    // 0 = off
 uniform float uFrame;    // changes every presented frame, so the grain is new each frame
+uniform float uDeband;   // 0 = off. Smooths 8-bit gradient steps, then dithers the result
+uniform float uRange;    // deband search radius in output pixels
 out vec4 outColor;
 
 float hash12(vec2 p)
@@ -37,6 +39,26 @@ void main()
 	vec2 uv = gl_FragCoord.xy / uRes;
 	vec3 c = textureLod(ps0, uv, 0.0).rgb;
 	vec3 lw = vec3(0.299, 0.587, 0.114);
+
+	if (uDeband > 0.0)
+	{
+		// Banding is a flat area with a step of one or two levels. Average 6 taps along a random direction (fixed per pixel,
+		// so it does not shimmer); use the average only if every tap is within a few levels of the centre, so real edges stay.
+		float ang = hash12(gl_FragCoord.xy + 17.0) * 6.2831853;
+		vec2 dir = vec2(cos(ang), sin(ang)) / uRes;
+		vec3 sum = c;
+		float spread = 0.0;
+		for (int i = 1; i <= 3; i++)
+		{
+			vec2 o = dir * (uRange * (float(i) / 3.0));
+			vec3 a = textureLod(ps0, uv + o, 0.0).rgb;
+			vec3 b = textureLod(ps0, uv - o, 0.0).rgb;
+			sum += a + b;
+			spread = max(spread, max(dot(abs(a - c), vec3(1.0)), dot(abs(b - c), vec3(1.0))));
+		}
+		float thr = (3.0 + 9.0 * uDeband) / 255.0; // summed over R, G, B
+		c = mix(sum / 7.0, c, smoothstep(thr, 2.0 * thr, spread));
+	}
 
 	if (uVibrance > 0.0)
 	{
@@ -67,6 +89,15 @@ void main()
 		float l = dot(c, lw);
 		float n = grainNoise(gl_FragCoord.xy, vec2(uFrame * 13.37, uFrame * 7.77));
 		c = clamp(c + vec3(n * uGrain * 0.03 * (0.3 + 0.7 * 4.0 * l * (1.0 - l))), 0.0, 1.0);
+	}
+
+	// Output dither: the averaged gradient has fractional levels, and an 8-bit screen would round them back into bands.
+	// Triangular noise of +-1 level, independent per channel, new each frame.
+	if (uDeband > 0.0)
+	{
+		vec2 p = gl_FragCoord.xy + vec2(uFrame * 5.13, uFrame * 3.71);
+		vec3 d = vec3(hash12(p), hash12(p + 41.7), hash12(p + 83.3)) + vec3(hash12(p + 127.1), hash12(p + 171.9), hash12(p + 213.5)) - 1.0;
+		c = clamp(c + d / 255.0, 0.0, 1.0);
 	}
 
 	outColor = vec4(c, 1.0);
