@@ -9,6 +9,9 @@ interface ModelRunner : AutoCloseable {
     /** One inference. Input and output are bytes in the model's layout, three channels. */
     fun run(tile: ByteArray): ByteArray
 
+    /** Redeclared so Java callers don't have to catch Exception (AutoCloseable.close() declares it). */
+    override fun close()
+
     /** Last-run stage times in ms: converting/writing the input, running the graph, reading/converting the output. */
     val tWrite: Float
     val tRun: Float
