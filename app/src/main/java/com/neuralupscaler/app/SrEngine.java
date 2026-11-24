@@ -305,10 +305,8 @@ final class SrEngine implements AutoCloseable {
         if (isFullFrame()) return fullFrameVerdict(w, h, dispW, dispH, fps);
         if (!supports(w, h))
             return String.format(Locale.US, "Video %dx%d is smaller than the model input %dx%d.", w, h, tileW, tileH);
-        long outPx = (long) w * scale * (long) h * scale;
-        if (dispW > 0 && dispH > 0 && outPx > 2L * dispW * dispH)
-            return String.format(Locale.US, "Model output (%dx%d) is far larger than the screen needs. Use a 1x-2x model.",
-                    w * scale, h * scale);
+        // A model output larger than the screen is fine: the GPU scales it down, which acts as supersampling.
+        // Only speed decides, below.
         float budget = 1000f / Math.max(1f, fps) * 0.7f;
         float est = tilesFor(w, h) * benchmarkTileMs();
         if (est > budget)
