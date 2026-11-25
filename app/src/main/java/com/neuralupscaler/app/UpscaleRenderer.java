@@ -181,6 +181,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private ByteBuffer packBuf, rgbUpload;
     private boolean rgbValid;
     private long frameSeq;
+    private long npuPending;   // seq of the frame the NPU thread is working on, 0 = none
     private int missStreak;
     private volatile boolean neuralReady;
     private volatile float neuralBudgetMs;
@@ -309,7 +310,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         for (int t : dead) if (t != 0) GLES20.glDeleteTextures(1, new int[]{t}, 0);
         int[] deadFbo = {mdlFbo, packFbo};
         for (int f : deadFbo) if (f != 0) GLES20.glDeleteFramebuffers(1, new int[]{f}, 0);
-        rgbValid = false; missStreak = 0; mdlW = 0; mdlH = 0; mdlFbo = 0; mdlTex = 0; packFbo = 0; packTex = 0; rgbTex = 0; rgbTexW = 0; rgbTexH = 0;
+        rgbValid = false; missStreak = 0; npuPending = 0; mdlW = 0; mdlH = 0; mdlFbo = 0; mdlTex = 0; packFbo = 0; packTex = 0; rgbTex = 0; rgbTexW = 0; rgbTexH = 0;
         this.neuralBudgetMs = budgetMs;
         this.neuralReady = eng != null;
         this.neuralEma = 0f; this.neuralSlowCount = 0; this.neuralDemotion = null;
@@ -339,7 +340,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         progWarp = 0; progGray = 0; grayFbo = 0; grayTex = 0; grayW = 0; grayH = 0; flowTex = 0; flowTexW = 0; flowTexH = 0; midFbo = 0; midTex = 0; midW = 0; midH = 0;
         srFbo[0] = 0; srFbo[1] = 0; srTexRing[0] = 0; srTexRing[1] = 0; srValid[0] = false; srValid[1] = false; srW = 0; srH = 0;
         interpWasOn = false; havePrev = false; lastShown = -1; prevGray = null; timerGen++;
-        progPack = 0; mdlFbo = 0; mdlTex = 0; packFbo = 0; packTex = 0; mdlW = 0; mdlH = 0; rgbTex = 0; rgbTexW = 0; rgbTexH = 0; rgbValid = false;
+        progPack = 0; mdlFbo = 0; mdlTex = 0; packFbo = 0; packTex = 0; mdlW = 0; mdlH = 0; rgbTex = 0; rgbTexW = 0; rgbTexH = 0; rgbValid = false; npuPending = 0;
         progLook = 0; progClean = 0; progOesDn = 0; lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0;
         lutA.key = null; lutA.tex = 0; lutA.size = 0; lutB.key = null; lutB.tex = 0; lutB.size = 0; lookActive = false;
         histFbo = 0; histTex = 0; histW = 0; histH = 0; histValid = false; histGap = false;
@@ -998,6 +999,40 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         return new int[]{ids[0], tex};
     }
 
+    /** Checks the NPU output size, uploads the uint8 RGB result into {@code rgbTex} (creating it when the size changes). */
+    private void uploadNpuResult(SrEngine eng, byte[] res, int ow, int oh, int texH) {
+        if (res.length != ow * oh * 3)
+            throw new IllegalStateException("Unexpected output size " + res.length + " vs " + (ow * oh * 3));
+
+        // 5) upload uint8 RGB straight to a texture
+        if (rgbTex == 0 || rgbTexW != ow || rgbTexH != texH) {
+            int[] id = new int[1];
+            if (rgbTex != 0) GLES20.glDeleteTextures(1, new int[]{rgbTex}, 0);
+            GLES20.glGenTextures(1, id, 0);
+            rgbTex = id[0];
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
+            // int8 models: raw signed bytes go into an SNORM texture (filterable, no CPU sign flip).
+            int ifmt = eng.signed ? (eng.nchw ? GLES30.GL_R8_SNORM : GLES30.GL_RGB8_SNORM) : (eng.nchw ? GLES20.GL_LUMINANCE : GLES20.GL_RGB);
+            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+            GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, ifmt, ow, texH, 0, upFmt(eng), upType(eng), null);
+            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            rgbTexW = ow; rgbTexH = texH;
+            rgbUpload = ByteBuffer.allocateDirect(ow * oh * 3);
+        }
+        rgbUpload.clear();
+        rgbUpload.put(res);
+        rgbUpload.flip();
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+        GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, ow, texH, upFmt(eng), upType(eng), rgbUpload);
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4);
+        rgbValid = true;
+    }
+
     /**
      * Full-frame NPU path: GPU scales the frame to the model input and packs it as raw RGB bytes, one bulk read
      * feeds the NPU thread, the uint8 RGB result is uploaded as a texture. No per-pixel CPU loops.
@@ -1057,54 +1092,25 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
                 GLES20.glViewport(0, 0, surfW, surfH);
 
-                // 4) hand to the NPU thread and wait (bounded) so this frame is shown in sync
-                final long seq = ++frameSeq;
-                boolean ok = pipe.submit(packBuf, seq);
+                // 4) one frame ahead: collect the previous frame's result (normally finished long ago), then send this frame.
+                //    The screen shows the newest finished result, so a model that takes 26-29 ms holds a 41.7 ms frame interval.
+                //    The picture lags the source by one frame. A late result repeats the last picture instead of dropping to GSR.
                 byte[] res = null;
-                if (ok) {
+                if (npuPending != 0) {
                     float elapsed = (System.nanoTime() - t0) / 1e6f;
-                    // neuralBudgetMs is 70% of the frame interval; wait up to ~95% of it (same deadline the tiled path uses),
-                    // or a 26 ms model passes the startup check and then times out every frame.
-                    long wait = (long) Math.max(2f, neuralBudgetMs * 1.35f - elapsed);
-                    res = pipe.await(seq, wait);
+                    long wait = (long) Math.max(0f, neuralBudgetMs * 1.35f - elapsed);
+                    res = pipe.await(npuPending, wait);
+                    if (res != null) npuPending = 0;
                 }
-                if (res == null) {
-                    rgbValid = false;
-                    if (++missStreak >= 12)
-                        demote(String.format(java.util.Locale.US, "NPU missed %d frames in a row (%.1f ms last run). Switched to GSR.", missStreak, pipe.npuMs()));
+                if (npuPending == 0 && pipe.submit(packBuf, frameSeq + 1)) npuPending = ++frameSeq;
+                if (res != null)
+                    missStreak = 0;
+                else if (++missStreak >= 12)
+                {
+                    demote(String.format(java.util.Locale.US, "NPU missed %d frames in a row (%.1f ms last run). Switched to GSR.", missStreak, pipe.npuMs()));
                     return false;
                 }
-                missStreak = 0;
-                if (res.length != ow * oh * 3)
-                    throw new IllegalStateException("Unexpected output size " + res.length + " vs " + (ow * oh * 3));
-
-                // 5) upload uint8 RGB straight to a texture
-                if (rgbTex == 0 || rgbTexW != ow || rgbTexH != texH) {
-                    int[] id = new int[1];
-                    if (rgbTex != 0) GLES20.glDeleteTextures(1, new int[]{rgbTex}, 0);
-                    GLES20.glGenTextures(1, id, 0);
-                    rgbTex = id[0];
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
-                    // int8 models: raw signed bytes go into an SNORM texture (filterable, no CPU sign flip).
-                    int ifmt = eng.signed ? (eng.nchw ? GLES30.GL_R8_SNORM : GLES30.GL_RGB8_SNORM) : (eng.nchw ? GLES20.GL_LUMINANCE : GLES20.GL_RGB);
-                    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
-                    GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, ifmt, ow, texH, 0, upFmt(eng), upType(eng), null);
-                    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4);
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-                    rgbTexW = ow; rgbTexH = texH;
-                    rgbUpload = ByteBuffer.allocateDirect(ow * oh * 3);
-                }
-                rgbUpload.clear();
-                rgbUpload.put(res);
-                rgbUpload.flip();
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
-                GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
-                GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, ow, texH, upFmt(eng), upType(eng), rgbUpload);
-                GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4);
-                rgbValid = true;
+                if (res != null) uploadNpuResult(eng, res, ow, oh, texH);
             }
             if (!rgbValid || rgbTex == 0) return false;
 
