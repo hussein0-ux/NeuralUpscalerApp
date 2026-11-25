@@ -240,6 +240,7 @@ final class SrEngine implements AutoCloseable {
     /** True when a w x h frame is processed as 2..4 native-resolution tiles instead of one rescaled frame. */
     boolean isTiled(int w, int h) {
         if (!isFullFrame() || w < tileW || h < tileH || (w == tileW && h == tileH)) return false;
+        if (TilePolicy.singleTileEnough(w, h, tileW, tileH, scale)) return false;   // one rescaled frame already gives enough pixels
         int n = tilesAlong(w, tileW) * tilesAlong(h, tileH);
         return n > 1 && n <= 4;
     }
@@ -306,7 +307,7 @@ final class SrEngine implements AutoCloseable {
             return "Model input width must be a multiple of 4.";
         float interval = 1000f / Math.max(1f, fps);
         float est = benchmarkFullFrameMs();
-        float budget = interval * 0.6f;   // leave room for GPU passes and the output upload
+        float budget = interval * 0.8f;   // leave room for GPU passes and the output upload
         if (est > budget)
             return String.format(Locale.US, "Too slow for real time: %.1f ms/frame vs %.0f ms budget at %.0f fps [write %.1f | NPU %.1f | read %.1f | sign-flip %.1f ms]. Staying on GSR.",
                     est, budget, fps, npu.getTWrite(), npu.getTRun(), npu.getTRead(), npu.getTFlip());
