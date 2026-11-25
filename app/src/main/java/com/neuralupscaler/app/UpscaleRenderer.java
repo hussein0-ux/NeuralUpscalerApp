@@ -1063,7 +1063,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 byte[] res = null;
                 if (ok) {
                     float elapsed = (System.nanoTime() - t0) / 1e6f;
-                    long wait = (long) Math.max(2f, neuralBudgetMs - elapsed);
+                    // neuralBudgetMs is 70% of the frame interval; wait up to ~95% of it (same deadline the tiled path uses),
+                    // or a 26 ms model passes the startup check and then times out every frame.
+                    long wait = (long) Math.max(2f, neuralBudgetMs * 1.35f - elapsed);
                     res = pipe.await(seq, wait);
                 }
                 if (res == null) {
