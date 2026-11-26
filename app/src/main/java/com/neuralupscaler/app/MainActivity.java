@@ -126,6 +126,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private boolean lutTetra, splitOn, draggingSplit;
     private float splitPos = 0.5f;
     private int deblockPct = 0, blendPct = 0, satPct = 50, lumPct = 50;
+    private int neuralPct = 100;   // 100 = model output only; lower blends the plain upscale back in (not part of the presets)
     // Episodes: the videos of the chosen folder, sorted by name.
     private final List<Uri> folderUris = new ArrayList<>();
     private final List<String> folderNames = new ArrayList<>();
@@ -702,15 +703,21 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         addLookRow(rows, "LUT blend (0 = LUT A, 100 = LUT B)", blendPct, v -> blendPct = v);
         addLookRow(rows, "Saturation (50 = unchanged)", satPct, v -> satPct = v);
         addLookRow(rows, "Luminance (50 = unchanged, +-1 stop)", lumPct, v -> lumPct = v);
+        addRow(rows, "Neural strength (100 = model only, lower blends the plain upscale back in to cut the plastic look)", neuralPct, v -> neuralPct = v, false);
         setupPresets();
     }
 
     private void addLookRow(LinearLayout parent, String label, int initialPct, java.util.function.IntConsumer set) {
+        addRow(parent, label, initialPct, set, true);
+    }
+
+    /** inPresets: false keeps the slider out of the preset table (a preset never moves it). */
+    private void addRow(LinearLayout parent, String label, int initialPct, java.util.function.IntConsumer set, boolean inPresets) {
         View row = getLayoutInflater().inflate(R.layout.row_slider, parent, false);
         ((TextView) row.findViewById(R.id.rowLabel)).setText(label);
         final TextView value = row.findViewById(R.id.rowValue);
         final Slider slider = row.findViewById(R.id.rowSlider);
-        lookSliders.add(slider);
+        if (inPresets) lookSliders.add(slider);
         slider.setValue(initialPct);
         value.setText(initialPct + "%");
         slider.addOnChangeListener((s, v, fromUser) -> {
@@ -803,6 +810,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         renderer.setClean(debandPct / 100f, temporalPct / 100f, deblockPct / 100f);
         renderer.setLut(lutKeyA, lutKeyB, blendPct / 100f, lutTetra);
         renderer.setGrade(satPct / 50f, (lumPct - 50) / 50f);
+        renderer.setNeuralBlend(1f - neuralPct / 100f);
     }
 
     private void syncSettingsUi() {
@@ -849,6 +857,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         autoNext = prefs.getBoolean("autoNext", false);
         deblockPct = prefs.getInt("deblockPct", 0);
         blendPct = prefs.getInt("blendPct", 0);
+        neuralPct = prefs.getInt("neuralPct", 100);
         satPct = prefs.getInt("satPct", 50);
         lumPct = prefs.getInt("lumPct", 50);
         lutPct = prefs.getInt("lutPct", 100);
@@ -878,6 +887,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .putBoolean("autoNext", autoNext)
                 .putInt("deblockPct", deblockPct)
                 .putInt("blendPct", blendPct)
+                .putInt("neuralPct", neuralPct)
                 .putInt("satPct", satPct)
                 .putInt("lumPct", lumPct)
                 .putInt("lutPct", lutPct)
