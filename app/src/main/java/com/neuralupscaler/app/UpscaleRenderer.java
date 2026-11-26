@@ -66,6 +66,12 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             + "  float d = luma(t) - lc;\n"
             + "  float w = ws * exp(d * d * k);\n"
             + "  acc += t * w; wsum += w;\n}\n"
+            // Temporal motion search helpers: luma of the history, and the summed absolute luma difference between this frame's
+            // 5-tap cross (centre, +x, -x, +y, -y in framebuffer directions) and the history's cross at q.
+            + "float hLuma(vec2 q) { return luma(texture2D(uHist, q).rgb); }\n"
+            + "float patchSad(vec2 q, vec4 c, float c4) {\n"
+            + "  return abs(hLuma(q) - c.x) + abs(hLuma(q + vec2(uTexel.x, 0.0)) - c.y) + abs(hLuma(q - vec2(uTexel.x, 0.0)) - c.z)\n"
+            + "       + abs(hLuma(q + vec2(0.0, uTexel.y)) - c.w) + abs(hLuma(q - vec2(0.0, uTexel.y)) - c4);\n}\n"
             + "void main() {\n"
             + "  vec3 c = texture2D(uTex, vUv).rgb;\n"
             + "  float lc = luma(c);\n"
@@ -84,17 +90,26 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             + "    if (uDbV > 0.5) d += axisD(vec2(0.0, 1.0), mod(p.y, 8.0), c, uDeblock);\n"
             + "    s = clamp(s + d, 0.0, 1.0);\n"
             + "  }\n"
-            // Temporal: blend with the previous output where the 5-tap local luma mean has not moved (static noise averages out);
-            // moving areas and scene cuts differ a lot, the weight falls to ~0 and the frame passes through. Same maths as TemporalMathTest.
+            // Temporal: blend with the previous output. The history is tried at 9 offsets (0 and +-2 px, 3x3) and the one whose
+            // 5-tap luma cross matches this frame best is used; offset 0 wins unless another is clearly better (0.04), so flat noise
+            // is not matched to noise. Slow motion is averaged along its path instead of skipped. The weight falls with the mean
+            // difference (scene cuts) and with the absolute difference (a misaligned edge would blur). Same maths as TemporalMotionTest.
             + "  if (uTemporal > 0.0) {\n"
             + "    vec2 hp = gl_FragCoord.xy * uTexel;\n"
-            + "    vec3 h = texture2D(uHist, hp).rgb;\n"
-            + "    float cm = lc + luma(texture2D(uTex, vUv + vec2(uTexel.x, 0.0)).rgb) + luma(texture2D(uTex, vUv - vec2(uTexel.x, 0.0)).rgb)\n"
-            + "             + luma(texture2D(uTex, vUv + vec2(0.0, uTexel.y)).rgb) + luma(texture2D(uTex, vUv - vec2(0.0, uTexel.y)).rgb);\n"
-            + "    float hm = luma(h) + luma(texture2D(uHist, hp + vec2(uTexel.x, 0.0)).rgb) + luma(texture2D(uHist, hp - vec2(uTexel.x, 0.0)).rgb)\n"
-            + "             + luma(texture2D(uHist, hp + vec2(0.0, uTexel.y)).rgb) + luma(texture2D(uHist, hp - vec2(0.0, uTexel.y)).rgb);\n"
+            + "    vec4 cur = vec4(lc, luma(T(vec2(1.0, 0.0))), luma(T(vec2(-1.0, 0.0))), luma(T(vec2(0.0, 1.0))));\n"
+            + "    float cur4 = luma(T(vec2(0.0, -1.0)));\n"
+            + "    float cm = cur.x + cur.y + cur.z + cur.w + cur4;\n"
+            + "    vec2 hq = hp; float sad = patchSad(hp, cur, cur4); float bestCost = sad;\n"
+            + "    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {\n"
+            + "      if (i == 0 && j == 0) continue;\n"
+            + "      vec2 q = hp + vec2(float(i), float(j)) * 2.0 * uTexel;\n"
+            + "      float a = patchSad(q, cur, cur4);\n"
+            + "      if (a + 0.04 < bestCost) { bestCost = a + 0.04; sad = a; hq = q; }\n"
+            + "    }\n"
+            + "    vec3 h = texture2D(uHist, hq).rgb;\n"
+            + "    float hm = luma(h) + hLuma(hq + vec2(uTexel.x, 0.0)) + hLuma(hq - vec2(uTexel.x, 0.0)) + hLuma(hq + vec2(0.0, uTexel.y)) + hLuma(hq - vec2(0.0, uTexel.y));\n"
             + "    float d = (cm - hm) * 0.2;\n"
-            + "    s = mix(s, h, uTemporal * 0.85 * exp(-d * d * 555.5556));\n"
+            + "    s = mix(s, h, uTemporal * 0.85 * exp(-d * d * 555.5556) * (1.0 - smoothstep(0.15, 0.40, sad)));\n"
             + "  }\n"
             + "  gl_FragColor = vec4(s, 1.0);\n}\n";
     private static final String UP_VERT_BODY = "layout(location = 0) in vec2 aPos;\nlayout(location = 1) in vec2 aUv;\nout highp vec4 in_TEXCOORD0;\nvoid main() {\n  gl_Position = vec4(aPos, 0.0, 1.0);\n  in_TEXCOORD0 = vec4(aUv, 0.0, 0.0);\n}";
