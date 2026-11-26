@@ -159,6 +159,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private volatile float deblockAmt;
     private volatile float lutAmt = 1f, clarity, vibrance, aaAmt, ditherAmt, detailAmt;
     private volatile float denoiseAmt, grainAmt, debandAmt, temporalAmt;
+    private volatile float skinAmt;   // synthetic skin texture, 0 = off
     private volatile boolean compare; // true = show the video without denoise, cleanup or look (hold-to-compare)
     private int histFbo, histTex, histW, histH; // previous OES-copy output, for the temporal denoise
     private boolean histValid, histGap;
@@ -588,8 +589,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     // is drawn into an output-sized texture first and endScreen() runs look.frag from it to the screen; otherwise
     // beginScreen() just binds the screen and endScreen() does nothing.
     // ---------------------------------------------------------------------------------------------------
+    /** Strength of the synthetic skin texture (look.frag), 0..1. */
+    public void setSkin(float amount) { this.skinAmt = clamp01(amount); }
+
     private boolean lookWanted() {
-        return progLook != 0 && !compare && ((lutKeyA != null && lutAmt > 0f) || clarity > 0f || vibrance > 0f || grainAmt > 0f || debandAmt > 0f
+        return progLook != 0 && !compare && ((lutKeyA != null && lutAmt > 0f) || clarity > 0f || vibrance > 0f || grainAmt > 0f || skinAmt > 0f || debandAmt > 0f
                 || saturation != 1f || luminance != 0f || splitPos >= 0f);
     }
 
@@ -623,6 +627,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uVibrance"), vibrance);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uLutAmt"), useLut ? lutAmt : 0f);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uGrain"), grainAmt);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uSkin"), skinAmt);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uDeband"), debandAmt);
         // the source's gradient steps are stretched by the upscale, so search about 6 source pixels out
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uRange"), Math.max(8f, Math.min(48f, 6f * surfH / Math.max(1, srcH))));

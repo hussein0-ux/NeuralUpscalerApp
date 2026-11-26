@@ -21,6 +21,7 @@ uniform float uLum;      // stops, 0 = unchanged
 uniform float uSplit;    // A/B: the left part of the screen (x fraction) shows the frame before this pass; < 0 = off
 uniform float uGrain;    // 0 = off
 uniform float uFrame;    // changes every presented frame, so the grain is new each frame
+uniform float uSkin;     // 0 = off. Pore-scale texture added to smooth skin-toned areas
 uniform float uDeband;   // 0 = off. Smooths 8-bit gradient steps, then dithers the result
 uniform float uRange;    // deband search radius in output pixels
 out vec4 outColor;
@@ -146,6 +147,25 @@ void main()
 	{
 		float l = dot(c, lw);
 		c = clamp((vec3(l) + (c - vec3(l)) * uSat) * exp2(uLum), 0.0, 1.0);
+	}
+
+	// Synthetic skin texture: an upscaled face is smooth where real skin has pores, so add fine luma noise where the pixel is skin-toned
+	// AND locally flat. Hair, edges and everything else get none. This is invented texture, not recovered detail.
+	if (uSkin > 0.0)
+	{
+		float y0 = dot(c0, lw);
+		float cb = 0.5 + dot(c, vec3(-0.168736, -0.331264, 0.5));
+		float cr = 0.5 + dot(c, vec3(0.5, -0.418688, -0.081312));
+		float yc = dot(c, lw);
+		float skin = smoothstep(0.28, 0.31, cb) * (1.0 - smoothstep(0.49, 0.52, cb))
+		           * smoothstep(0.50, 0.53, cr) * (1.0 - smoothstep(0.66, 0.70, cr))
+		           * smoothstep(0.08, 0.20, yc) * (1.0 - smoothstep(0.85, 0.95, yc));
+		vec2 o = 2.0 / uRes;
+		float m = 0.25 * (dot(textureLod(ps0, uv + vec2( o.x, 0.0), 0.0).rgb, lw) + dot(textureLod(ps0, uv + vec2(-o.x, 0.0), 0.0).rgb, lw)
+		                + dot(textureLod(ps0, uv + vec2(0.0,  o.y), 0.0).rgb, lw) + dot(textureLod(ps0, uv + vec2(0.0, -o.y), 0.0).rgb, lw));
+		float flatArea = 1.0 - smoothstep(0.01, 0.05, abs(y0 - m));
+		float n = grainNoise(gl_FragCoord.xy * 0.7, vec2(uFrame * 3.1 + 91.0, uFrame * 5.9 + 17.0));
+		c = clamp(c + vec3(n * uSkin * 0.04 * skin * flatArea), 0.0, 1.0);
 	}
 
 	// Anti-plastic grain: new every frame, strongest in the midtones, same on all channels (luma grain).

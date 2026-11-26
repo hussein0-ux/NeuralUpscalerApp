@@ -127,6 +127,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private float splitPos = 0.5f;
     private int deblockPct = 0, blendPct = 0, satPct = 50, lumPct = 50;
     private int neuralPct = 100;   // 100 = model output only; lower blends the plain upscale back in (not part of the presets)
+    private int skinPct = 0;       // synthetic skin texture; off by default, not part of the presets
     // Episodes: the videos of the chosen folder, sorted by name.
     private final List<Uri> folderUris = new ArrayList<>();
     private final List<String> folderNames = new ArrayList<>();
@@ -704,6 +705,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         addLookRow(rows, "Saturation (50 = unchanged)", satPct, v -> satPct = v);
         addLookRow(rows, "Luminance (50 = unchanged, +-1 stop)", lumPct, v -> lumPct = v);
         addRow(rows, "Neural strength (100 = model only, lower blends the plain upscale back in to cut the plastic look)", neuralPct, v -> neuralPct = v, false);
+        addRow(rows, "Skin texture (adds fine pore-like detail to smooth skin tones; invented, not recovered)", skinPct, v -> skinPct = v, false);
         setupPresets();
     }
 
@@ -811,6 +813,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         renderer.setLut(lutKeyA, lutKeyB, blendPct / 100f, lutTetra);
         renderer.setGrade(satPct / 50f, (lumPct - 50) / 50f);
         renderer.setNeuralBlend(1f - neuralPct / 100f);
+        renderer.setSkin(skinPct / 100f);
     }
 
     private void syncSettingsUi() {
@@ -858,6 +861,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         deblockPct = prefs.getInt("deblockPct", 0);
         blendPct = prefs.getInt("blendPct", 0);
         neuralPct = prefs.getInt("neuralPct", 100);
+        skinPct = prefs.getInt("skinPct", 0);
         satPct = prefs.getInt("satPct", 50);
         lumPct = prefs.getInt("lumPct", 50);
         lutPct = prefs.getInt("lutPct", 100);
@@ -888,6 +892,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .putInt("deblockPct", deblockPct)
                 .putInt("blendPct", blendPct)
                 .putInt("neuralPct", neuralPct)
+                .putInt("skinPct", skinPct)
                 .putInt("satPct", satPct)
                 .putInt("lumPct", lumPct)
                 .putInt("lutPct", lutPct)
