@@ -46,7 +46,11 @@ import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.text.Cue;
 import androidx.media3.common.text.CueGroup;
+import androidx.media3.common.audio.AudioProcessor;
+import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
 
 import com.google.android.material.bottomsheet.BottomSheetBehavior;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
@@ -132,6 +136,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private FaceRestorer faces;
     private volatile boolean faceLoading;
     private TextView faceInfoTv;
+    private final AudioDelay audioDelay = new AudioDelay();   // sound delay that matches the picture lag of the enhancement steps
+    private int avPct = 40;         // audio delay, 1% = 2 ms, so 40% = 80 ms
     private int skinPct = 0;       // synthetic skin texture; off by default, not part of the presets
     // Episodes: the videos of the chosen folder, sorted by name.
     private final List<Uri> folderUris = new ArrayList<>();
@@ -426,8 +432,21 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         lutGroup = findViewById(R.id.lutGroup);
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void createPlayer() {
-        player = new ExoPlayer.Builder(this).build();
+        final AudioDelay delay = audioDelay;
+        DefaultRenderersFactory renderers = new DefaultRenderersFactory(this) {
+            @Override
+            protected AudioSink buildAudioSink(android.content.Context context, boolean enableFloatOutput,
+                                               boolean enableAudioTrackPlaybackParams) {
+                return new DefaultAudioSink.Builder(context)
+                        .setAudioProcessors(new AudioProcessor[]{delay})
+                        .setEnableFloatOutput(enableFloatOutput)
+                        .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                        .build();
+            }
+        };
+        player = new ExoPlayer.Builder(this, renderers).build();
         player.setAudioAttributes(new AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true);
         player.setHandleAudioBecomingNoisy(true);
@@ -785,6 +804,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         addLookRow(rows, "Luminance (50 = unchanged, +-1 stop)", lumPct, v -> lumPct = v);
         addRow(rows, "Neural strength (100 = model only, lower blends the plain upscale back in to cut the plastic look)", neuralPct, v -> neuralPct = v, false);
         addRow(rows, "Skin texture (adds fine pore-like detail to smooth skin tones; invented, not recovered)", skinPct, v -> skinPct = v, false);
+        addRow(rows, "Audio delay (1% = 2 ms; 40% = 80 ms). The generated-frame and neural steps hold the picture back by 1 to 2 frames, raise this until lips match the voice", avPct, v -> avPct = v, false);
         addRow(rows, "Face restoration (0 = off; needs the two face models, uses the NPU, can cost smoothness)", facePct, v -> facePct = v, false);
         addRow(rows, "Face invention (0 = only add real fine detail, 100 = replace the face, hair edge and jaw with the restored one; can look wrong)", invPct, v -> invPct = v, false);
         setupPresets();
@@ -940,6 +960,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         renderer.setNeuralBlend(1f - neuralPct / 100f);
         renderer.setSkin(skinPct / 100f);
         renderer.setFaceAmount(facePct / 100f);
+        audioDelay.setDelayMs(avPct * 2);
         renderer.setFaceReplace(invPct / 100f);
         ensureFaces();
     }
@@ -991,6 +1012,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         neuralPct = prefs.getInt("neuralPct", 100);
         skinPct = prefs.getInt("skinPct", 0);
         facePct = prefs.getInt("facePct", 0);
+        avPct = prefs.getInt("avPct", 40);
         invPct = prefs.getInt("invPct", 70);
         satPct = prefs.getInt("satPct", 50);
         lumPct = prefs.getInt("lumPct", 50);
@@ -1024,6 +1046,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .putInt("neuralPct", neuralPct)
                 .putInt("skinPct", skinPct)
                 .putInt("facePct", facePct)
+                .putInt("avPct", avPct)
                 .putInt("invPct", invPct)
                 .putInt("satPct", satPct)
                 .putInt("lumPct", lumPct)
