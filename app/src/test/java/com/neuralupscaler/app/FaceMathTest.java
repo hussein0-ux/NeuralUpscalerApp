@@ -173,4 +173,16 @@ public class FaceMathTest {
         float[] stale = FaceMath.passStrengths(1f, 1f, 0.5f);
         assertEquals(0.5f, stale[0], EPS);              // everything fades with age
     }
+
+    @Test public void probabilityNoiseFromHalfPrecisionIsNotTreatedAsLogits() {
+        final int n = 80 * 80;
+        float[] cls = new float[n], obj = new float[n], bbox = new float[n * 4], kps = new float[n * 10];
+        java.util.Arrays.fill(cls, 0.001f); java.util.Arrays.fill(obj, 0.001f);
+        cls[0] = -0.002f; obj[1] = 1.003f;                 // out-of-range noise, still probabilities
+        cls[100] = 0.9f; obj[100] = 0.95f;                  // the one real face
+        List<float[]> out = new ArrayList<>();
+        FaceMath.decodeStride(cls, obj, bbox, kps, 8, FaceMath.DET, 0.5f, out);
+        assertEquals(1, out.size());                        // before the fix a sigmoid made every anchor score 0.5
+        assertTrue(!FaceMath.needsSigmoid(cls) && FaceMath.needsSigmoid(new float[]{-4f, 0.2f}));
+    }
 }

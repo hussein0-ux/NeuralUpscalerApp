@@ -155,8 +155,12 @@ final class FaceMath {
 
     // ------------------------------------------------------------------------------------------ YuNet decoding
 
+    /**
+     * True when the tensor holds logits. Probabilities can stray a little outside 0..1 from half-precision maths
+     * (an NPU gives -0.001 or 1.002), so only values clearly outside the range count.
+     */
     static boolean needsSigmoid(float[] a) {
-        for (float v : a) if (v < 0f || v > 1f) return true;
+        for (float v : a) if (v < -0.05f || v > 1.05f) return true;
         return false;
     }
 

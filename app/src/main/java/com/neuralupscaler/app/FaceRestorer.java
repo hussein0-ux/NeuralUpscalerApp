@@ -24,6 +24,7 @@ import java.util.Map;
  */
 final class FaceRestorer implements AutoCloseable {
     static final int MAX_FACES = 3;
+    private static final int MAX_DETECTIONS = 8;
     private static final float MIN_SCORE = 0.5f;
     private static final float MIN_FACE_PX = 28f;           // widest side of the detection box, in capture pixels
     private static final long DROP_AFTER_NS = 700_000_000L;  // a track unseen this long is forgotten
@@ -339,6 +340,7 @@ final class FaceRestorer implements AutoCloseable {
             FaceMath.decodeStride(g[0], g[1], g[2], g[3], e.getKey(), FaceMath.DET, MIN_SCORE, raw);
         }
         List<float[]> keep = FaceMath.nms(raw, 0.3f);
+        if (keep.size() > MAX_DETECTIONS) keep = new ArrayList<>(keep.subList(0, MAX_DETECTIONS));   // best scores first
         for (float[] d : keep) for (int i = 0; i < 4; i++) d[i] /= scale;
         for (float[] d : keep) for (int i = 5; i < 15; i++) d[i] /= scale;
         return keep;
