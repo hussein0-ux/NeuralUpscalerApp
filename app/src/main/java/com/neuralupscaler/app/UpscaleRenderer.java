@@ -1324,7 +1324,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                     npuPending = ++frameSeq;
                     baseInFlight = baseMix > 0f ? captureBase(fboW != mw || fboH != mh, mw, mh) : -1;
                 }
-                if (res == null && faces != null && faces.isBusy()) faces.backOff();
+                if (res == null && faces != null && faces.isRestoring()) faces.backOff();
                 if (res != null)
                     missStreak = 0;
                 else if (++missStreak >= 12)

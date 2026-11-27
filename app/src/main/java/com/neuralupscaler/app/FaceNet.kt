@@ -47,3 +47,34 @@ class FaceNet(ctx: Context, modelFile: File) : AutoCloseable {
         try { (env as? AutoCloseable)?.close() } catch (_: Throwable) {}
     }
 }
+
+/** Any float32 TFLite model on the NPU, all outputs returned (used for the YuNet face detector). Output order is the model's. */
+class FloatNet(ctx: Context, modelFile: File) : AutoCloseable {
+    private val env: Environment
+    private val model: CompiledModel
+    private val inputs: List<TensorBuffer>
+    private val outputs: List<TensorBuffer>
+
+    init {
+        env = Environment.create(BuiltinNpuAcceleratorProvider(ctx))
+        val options = CompiledModel.Options(Accelerator.NPU).apply {
+            qualcommOptions = CompiledModel.QualcommOptions(
+                htpPerformanceMode = CompiledModel.QualcommOptions.HtpPerformanceMode.HIGH_PERFORMANCE
+            )
+        }
+        model = CompiledModel.create(modelFile.absolutePath, options, env)
+        inputs = model.createInputBuffers()
+        outputs = model.createOutputBuffers()
+    }
+
+    fun run(input: FloatArray): Array<FloatArray> {
+        inputs[0].writeFloat(input)
+        model.run(inputs, outputs)
+        return Array(outputs.size) { outputs[it].readFloat() }
+    }
+
+    override fun close() {
+        try { model.close() } catch (_: Throwable) {}
+        try { (env as? AutoCloseable)?.close() } catch (_: Throwable) {}
+    }
+}

@@ -28,7 +28,7 @@ final class FaceRestorer implements AutoCloseable {
     private static final float MIN_FACE_PX = 40f;           // widest side of the detection box, in capture pixels
     private static final long DROP_AFTER_NS = 700_000_000L;  // a track unseen this long is forgotten
     private static final long MAX_AHEAD_NS = 250_000_000L;   // how far a pose is extrapolated past the newest detection
-    private static final int MAX_GAP_MS = 800;
+    private static final int MAX_GAP_MS = 400;
 
     interface Status { void onStatus(String s); }
 
@@ -63,6 +63,7 @@ final class FaceRestorer implements AutoCloseable {
     // set once in the constructor (not final: they are assigned inside its try block)
     private FaceNet net;
     private Interpreter det;
+    private FloatNet detNpu;       // YuNet on the NPU; null = CPU interpreter
     private boolean detNchw;
     private int[] detStride;      // per output tensor: stride
     private int[] detChannels;    // per output tensor: 1, 4 or 10
@@ -73,7 +74,7 @@ final class FaceRestorer implements AutoCloseable {
 
     private final Object lock = new Object();
     private Frame pending;
-    private volatile boolean busy, running = true, failed;
+    private volatile boolean busy, running = true, failed, restoring;
     private volatile float gapMs = 0f;
     private volatile long lastDoneNs;
     private volatile float lastRunMs, lastDetMs;
@@ -117,6 +118,16 @@ final class FaceRestorer implements AutoCloseable {
                 detOut[i] = new float[anchors * ch];
             }
             detIn = ByteBuffer.allocateDirect(detInFloats.length * 4).order(ByteOrder.nativeOrder());
+            try {
+                detNpu = new FloatNet(ctx, yunet);
+                float[][] probe = detNpu.run(detInFloats);       // checks the output order and sizes against the interpreter's
+                boolean same = probe.length == detOut.length;
+                for (int i = 0; same && i < probe.length; i++) same = probe[i].length == detOut[i].length;
+                if (!same) { detNpu.close(); detNpu = null; }
+            } catch (Throwable t) {
+                if (detNpu != null) { try { detNpu.close(); } catch (Throwable ignored) {} }
+                detNpu = null;
+            }
             if (status != null) status.onStatus("Face models: compiling the restorer on the NPU (about 17 s)...");
             n = new FaceNet(ctx, gfpgan);
         } catch (Throwable t) {
@@ -151,10 +162,11 @@ final class FaceRestorer implements AutoCloseable {
         synchronized (lock) { pending = f; busy = true; lock.notifyAll(); }
     }
 
-    boolean isBusy() { return busy; }
+    /** True only while GFPGAN is running on the NPU (not while detecting or waiting). */
+    boolean isRestoring() { return restoring; }
 
     /** The NPU pipeline missed a frame while a face was running: wait longer between runs. */
-    void backOff() { gapMs = Math.min(MAX_GAP_MS, Math.max(60f, gapMs * 2f)); }
+    void backOff() { gapMs = Math.min(MAX_GAP_MS, Math.max(40f, gapMs * 1.4f + 15f)); }
 
     boolean hasFailed() { return failed; }
 
@@ -195,7 +207,7 @@ final class FaceRestorer implements AutoCloseable {
             }
             try {
                 cycle(f);
-                gapMs *= 0.92f;
+                gapMs *= 0.85f;
                 if (gapMs < 4f) gapMs = 0f;
                 if (facesSeen == 0) gapMs = Math.max(gapMs, 160f);   // nobody on screen: look again in a few frames, not every one
             } catch (Throwable t) {
@@ -234,7 +246,8 @@ final class FaceRestorer implements AutoCloseable {
         float[] in = new float[3 * FaceMath.FACE * FaceMath.FACE];
         FaceMath.faceInput(f.rgba, f.w, f.h, pick.pose, in);
         float[] out = new float[in.length];
-        lastRunMs = net.run(in, out);
+        restoring = true;
+        try { lastRunMs = net.run(in, out); } finally { restoring = false; }
         int next;
         synchronized (lock) { next = (pick.texIdx + 1) & 1; }
         FaceMath.faceOutput(out, pick.tex[next]);          // the renderer may still read the other buffer
@@ -242,7 +255,7 @@ final class FaceRestorer implements AutoCloseable {
     }
 
     private void updateTracks(List<float[]> dets, long ts) {
-        boolean[] used = new boolean[tracks.size()];
+        boolean[] used = new boolean[tracks.size() + dets.size() + 1];   // tracks added below are never matched in the same frame
         for (float[] d : dets) {
             float w = d[2] - d[0];
             float[] lm = new float[10];
@@ -269,6 +282,7 @@ final class FaceRestorer implements AutoCloseable {
                 t.id = nextId++;
                 t.pose = pose; t.tPose = ts; t.tSeen = ts; t.lm = lm; t.size = w;
                 tracks.add(t);
+                used[tracks.size() - 1] = true;
             }
         }
         for (int i = tracks.size() - 1; i >= 0; i--) {
@@ -299,13 +313,17 @@ final class FaceRestorer implements AutoCloseable {
             ob[i] = ByteBuffer.allocateDirect(detOut[i].length * 4).order(ByteOrder.nativeOrder());
             outs.put(i, ob[i]);
         }
-        det.runForMultipleInputsOutputs(new Object[]{detIn}, outs);
+        float[][] npuOut = null;
+        if (detNpu != null) {
+            try { npuOut = detNpu.run(detInFloats); } catch (Throwable t) { detNpu = null; }   // fall back to the CPU for good
+        }
+        if (npuOut == null) det.runForMultipleInputsOutputs(new Object[]{detIn}, outs);
 
         // group the output tensors by stride and channel count (the two 1-channel ones are cls and obj; the score is symmetric)
         Map<Integer, float[][]> byStride = new HashMap<>();
         for (int i = 0; i < ob.length; i++) {
-            ob[i].rewind();
-            ob[i].asFloatBuffer().get(detOut[i]);
+            if (npuOut != null) System.arraycopy(npuOut[i], 0, detOut[i], 0, detOut[i].length);
+            else { ob[i].rewind(); ob[i].asFloatBuffer().get(detOut[i]); }
             float[] data = detChanFirst[i] ? FaceMath.channelsFirstToRowMajor(detOut[i], detOut[i].length / detChannels[i], detChannels[i]) : detOut[i];
             float[][] g = byStride.get(detStride[i]);
             if (g == null) { g = new float[4][]; byStride.put(detStride[i], g); }
@@ -334,6 +352,7 @@ final class FaceRestorer implements AutoCloseable {
             try { worker.join(2000); } catch (InterruptedException ignored) {}
         }
         try { net.close(); } catch (Throwable ignored) {}
+        try { if (detNpu != null) detNpu.close(); } catch (Throwable ignored) {}
         try { det.close(); } catch (Throwable ignored) {}
     }
 }
