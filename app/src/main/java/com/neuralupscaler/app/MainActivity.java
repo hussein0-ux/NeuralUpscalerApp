@@ -150,6 +150,32 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 if (uri != null) importLut(uri);
             });
 
+    private final ActivityResultLauncher<String> benchPicker =
+            registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> {
+                if (uri == null) return;
+                Toast.makeText(this, "Benchmarking on the NPU…", Toast.LENGTH_SHORT).show();
+                new Thread(() -> {
+                    String report;
+                    try {
+                        report = NpuBench.run(this, uri);
+                    } catch (Throwable t) {
+                        report = "Failed: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+                    }
+                    final String text = report;
+                    runOnUiThread(() -> {
+                        android.widget.TextView tv = new android.widget.TextView(this);
+                        tv.setText(text);
+                        tv.setTextIsSelectable(true);
+                        tv.setPadding(48, 32, 48, 0);
+                        new android.app.AlertDialog.Builder(this)
+                                .setTitle("NPU benchmark")
+                                .setView(tv)
+                                .setPositiveButton("OK", null)
+                                .show();
+                    });
+                }).start();
+            });
+
     private final ActivityResultLauncher<String> videoModelPicker =
             registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> {
                 if (uri == null) return;
@@ -571,6 +597,11 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, Math.round(8 * getResources().getDisplayMetrics().density), 0, Math.round(16 * getResources().getDisplayMetrics().density));
         settingsContent.addView(tfliteBtn, index + 1, lp);
+
+        MaterialButton benchBtn = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        benchBtn.setText("Benchmark any .tflite on the NPU (speed only)");
+        benchBtn.setOnClickListener(v -> benchPicker.launch("*/*"));
+        settingsContent.addView(benchBtn, index + 2, new LinearLayout.LayoutParams(lp));
 
         MaterialSwitch interpSw = new MaterialSwitch(this);
         interpSw.setText("Frame interpolation (2x frame rate)");
