@@ -1,0 +1,242 @@
+package com.neuralupscaler.app;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+/**
+ * Pure maths for the face restoration pass: YuNet decoding, FFHQ alignment and the pose extrapolation between model runs.
+ * No Android or GPU types, so it is unit tested on the JVM.
+ *
+ * Frames are RGBA bytes, top row first. A "pose" is the similarity transform {a, b, tx, ty} that maps frame pixels to face
+ * pixels:  x' = a*x - b*y + tx,  y' = b*x + a*y + ty.
+ */
+final class FaceMath {
+    private FaceMath() {}
+
+    static final int FACE = 512;   // GFPGAN input / output size
+    static final int DET = 640;    // YuNet input size
+
+    /** FFHQ 512 template used by GFPGAN: image-left eye, image-right eye, nose, image-left mouth corner, image-right mouth corner. */
+    static final float[] TEMPLATE = {
+            192.98138f, 239.94708f, 318.90277f, 240.19360f, 256.63416f, 314.01935f, 201.26117f, 371.41043f, 313.08905f, 371.15118f};
+
+    // ------------------------------------------------------------------------------------------ alignment
+
+    /** Least-squares similarity (rotation + uniform scale + shift) taking the points [src] onto [dst]; both are x,y pairs. */
+    static float[] fitSimilarity(float[] src, float[] dst) {
+        final int n = src.length / 2;
+        double msx = 0, msy = 0, mdx = 0, mdy = 0;
+        for (int i = 0; i < n; i++) { msx += src[2 * i]; msy += src[2 * i + 1]; mdx += dst[2 * i]; mdy += dst[2 * i + 1]; }
+        msx /= n; msy /= n; mdx /= n; mdy /= n;
+        double den = 0, an = 0, bn = 0;
+        for (int i = 0; i < n; i++) {
+            double sx = src[2 * i] - msx, sy = src[2 * i + 1] - msy, dx = dst[2 * i] - mdx, dy = dst[2 * i + 1] - mdy;
+            den += sx * sx + sy * sy;
+            an += sx * dx + sy * dy;
+            bn += sx * dy - sy * dx;
+        }
+        if (den < 1e-9) return new float[]{1f, 0f, (float) (mdx - msx), (float) (mdy - msy)};
+        double a = an / den, b = bn / den;
+        return new float[]{(float) a, (float) b, (float) (mdx - (a * msx - b * msy)), (float) (mdy - (b * msx + a * msy))};
+    }
+
+    /** RMS distance (in dst pixels) between the [src] points moved by pose [m] and [dst]. */
+    static float residual(float[] m, float[] src, float[] dst) {
+        final int n = src.length / 2;
+        double s = 0;
+        for (int i = 0; i < n; i++) {
+            float x = src[2 * i], y = src[2 * i + 1];
+            float u = m[0] * x - m[1] * y + m[2], v = m[1] * x + m[0] * y + m[3];
+            double du = u - dst[2 * i], dv = v - dst[2 * i + 1];
+            s += du * du + dv * dv;
+        }
+        return (float) Math.sqrt(s / n);
+    }
+
+    /** Frame position of face pixel (u, v). */
+    static float[] faceToFrame(float[] m, float u, float v) {
+        float det = m[0] * m[0] + m[1] * m[1];
+        float du = u - m[2], dv = v - m[3];
+        return new float[]{(m[0] * du + m[1] * dv) / det, (-m[1] * du + m[0] * dv) / det};
+    }
+
+    /** Frame pixels per face pixel (how large the face is in the frame, as a width of the 512 crop). */
+    static float framePixelsPerFacePixel(float[] m) { return 1f / (float) Math.sqrt(m[0] * m[0] + m[1] * m[1]); }
+
+    /**
+     * Pose at time [t] from the two latest detections: linear motion, limited to [maxAhead] past the newest one
+     * (and never backwards). Times are in any one unit.
+     */
+    static float[] extrapolate(float[] last, float[] prev, long tLast, long tPrev, long t, long maxAhead) {
+        if (prev == null || tLast <= tPrev) return last;
+        float k = (float) (Math.min(Math.max(t - tLast, 0L), maxAhead)) / (float) (tLast - tPrev);
+        float[] r = new float[4];
+        for (int i = 0; i < 4; i++) r[i] = last[i] + (last[i] - prev[i]) * k;
+        if (r[0] * r[0] + r[1] * r[1] < 1e-8f) return last;
+        return r;
+    }
+
+    // ------------------------------------------------------------------------------------------ sampling
+
+    /**
+     * Warps the face described by pose [m] out of an RGBA frame into a 512x512 crop, written as RGB planes in [-1, 1]
+     * (the GFPGAN input). Outside the frame the crop is the grey facexlib uses.
+     */
+    static void faceInput(byte[] rgba, int w, int h, float[] m, float[] out) {
+        final int plane = FACE * FACE;
+        final float det = m[0] * m[0] + m[1] * m[1];
+        final float ia = m[0] / det, ib = m[1] / det;
+        final float gr = 135f / 127.5f - 1f, gg = 133f / 127.5f - 1f, gb = 132f / 127.5f - 1f;
+        for (int v = 0; v < FACE; v++) {
+            float dv = v + 0.5f - m[3];
+            for (int u = 0; u < FACE; u++) {
+                float du = u + 0.5f - m[2];
+                float x = ia * du + ib * dv - 0.5f;     // pixel-centre coordinates: pixel i is centred at i
+                float y = -ib * du + ia * dv - 0.5f;
+                int o = v * FACE + u;
+                if (x < -0.5f || y < -0.5f || x > w - 0.5f || y > h - 0.5f) {
+                    out[o] = gr; out[plane + o] = gg; out[2 * plane + o] = gb;
+                    continue;
+                }
+                int x0 = (int) Math.floor(x), y0 = (int) Math.floor(y);
+                float fx = x - x0, fy = y - y0;
+                int xa = Math.max(0, Math.min(w - 1, x0)), xb = Math.max(0, Math.min(w - 1, x0 + 1));
+                int ya = Math.max(0, Math.min(h - 1, y0)), yb = Math.max(0, Math.min(h - 1, y0 + 1));
+                int p00 = (ya * w + xa) * 4, p10 = (ya * w + xb) * 4, p01 = (yb * w + xa) * 4, p11 = (yb * w + xb) * 4;
+                for (int c = 0; c < 3; c++) {
+                    float top = (rgba[p00 + c] & 255) * (1f - fx) + (rgba[p10 + c] & 255) * fx;
+                    float bot = (rgba[p01 + c] & 255) * (1f - fx) + (rgba[p11 + c] & 255) * fx;
+                    out[c * plane + o] = (top * (1f - fy) + bot * fy) / 127.5f - 1f;
+                }
+            }
+        }
+    }
+
+    /** GFPGAN output (RGB planes in [-1, 1]) to RGBA bytes, top row first. */
+    static void faceOutput(float[] chw, byte[] rgba) {
+        final int plane = FACE * FACE;
+        for (int i = 0; i < plane; i++) {
+            for (int c = 0; c < 3; c++) {
+                int v = Math.round((chw[c * plane + i] + 1f) * 127.5f);
+                rgba[i * 4 + c] = (byte) (v < 0 ? 0 : Math.min(v, 255));
+            }
+            rgba[i * 4 + 3] = (byte) 255;
+        }
+    }
+
+    /**
+     * Letterboxes an RGBA frame into the YuNet input: top-left aligned, scaled to fit, zero padded, BGR planes in 0..255.
+     * [out] needs 3*DET*DET floats. Returns the scale (input pixels per frame pixel).
+     */
+    static float yunetInput(byte[] rgba, int w, int h, float[] out) {
+        final float scale = Math.min((float) DET / w, (float) DET / h);
+        final int dw = Math.max(1, Math.min(DET, Math.round(w * scale))), dh = Math.max(1, Math.min(DET, Math.round(h * scale)));
+        final int plane = DET * DET;
+        java.util.Arrays.fill(out, 0f);
+        for (int y = 0; y < dh; y++) {
+            float sy = Math.max(0f, Math.min(h - 1f, (y + 0.5f) / scale - 0.5f));
+            int y0 = (int) sy, y1 = Math.min(h - 1, y0 + 1);
+            float fy = sy - y0;
+            for (int x = 0; x < dw; x++) {
+                float sx = Math.max(0f, Math.min(w - 1f, (x + 0.5f) / scale - 0.5f));
+                int x0 = (int) sx, x1 = Math.min(w - 1, x0 + 1);
+                float fx = sx - x0;
+                int p00 = (y0 * w + x0) * 4, p10 = (y0 * w + x1) * 4, p01 = (y1 * w + x0) * 4, p11 = (y1 * w + x1) * 4;
+                for (int c = 0; c < 3; c++) {          // c = 0 is R in the frame; the model wants B first
+                    float top = (rgba[p00 + c] & 255) * (1f - fx) + (rgba[p10 + c] & 255) * fx;
+                    float bot = (rgba[p01 + c] & 255) * (1f - fx) + (rgba[p11 + c] & 255) * fx;
+                    out[(2 - c) * plane + y * DET + x] = top * (1f - fy) + bot * fy;
+                }
+            }
+        }
+        return scale;
+    }
+
+    // ------------------------------------------------------------------------------------------ YuNet decoding
+
+    static boolean needsSigmoid(float[] a) {
+        for (float v : a) if (v < 0f || v > 1f) return true;
+        return false;
+    }
+
+    static float sigmoid(float x) { return 1f / (1f + (float) Math.exp(-x)); }
+
+    /**
+     * Decodes one YuNet stride into detections {x1, y1, x2, y2, score, lm0x, lm0y, ... lm4x, lm4y} in input pixels.
+     * All arrays are row-major [anchor][channel]: cls and obj 1 channel, bbox 4, kps 10. The score is sqrt(cls * obj).
+     */
+    static void decodeStride(float[] cls, float[] obj, float[] bbox, float[] kps, int stride, int inW, float thr, List<float[]> out) {
+        final int n = cls.length;
+        final int cols = inW / stride;
+        final boolean sc = needsSigmoid(cls), so = needsSigmoid(obj);
+        for (int i = 0; i < n; i++) {
+            float c = sc ? sigmoid(cls[i]) : cls[i], o = so ? sigmoid(obj[i]) : obj[i];
+            c = Math.max(0f, Math.min(1f, c)); o = Math.max(0f, Math.min(1f, o));
+            float score = (float) Math.sqrt(c * o);
+            if (score < thr) continue;
+            int r = i / cols, col = i % cols;
+            float cx = (col + bbox[i * 4]) * stride, cy = (r + bbox[i * 4 + 1]) * stride;
+            float bw = (float) Math.exp(bbox[i * 4 + 2]) * stride, bh = (float) Math.exp(bbox[i * 4 + 3]) * stride;
+            float[] d = new float[15];
+            d[0] = cx - bw / 2f; d[1] = cy - bh / 2f; d[2] = cx + bw / 2f; d[3] = cy + bh / 2f; d[4] = score;
+            for (int k = 0; k < 5; k++) {
+                d[5 + 2 * k] = (kps[i * 10 + 2 * k] + col) * stride;
+                d[6 + 2 * k] = (kps[i * 10 + 2 * k + 1] + r) * stride;
+            }
+            out.add(d);
+        }
+    }
+
+    static float iou(float[] a, float[] b) {
+        float ix = Math.max(0f, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
+        float iy = Math.max(0f, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+        float inter = ix * iy;
+        float u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter;
+        return u <= 0f ? 0f : inter / u;
+    }
+
+    /** Greedy non-maximum suppression, best score first. */
+    static List<float[]> nms(List<float[]> dets, float iouThr) {
+        List<float[]> sorted = new ArrayList<>(dets);
+        Collections.sort(sorted, (p, q) -> Float.compare(q[4], p[4]));
+        List<float[]> keep = new ArrayList<>();
+        for (float[] d : sorted) {
+            boolean ok = true;
+            for (float[] k : keep) if (iou(d, k) > iouThr) { ok = false; break; }
+            if (ok) keep.add(d);
+        }
+        return keep;
+    }
+
+    /** Turns a [channels][anchors] tensor into row-major [anchors][channels]. */
+    static float[] channelsFirstToRowMajor(float[] a, int anchors, int channels) {
+        float[] r = new float[a.length];
+        for (int c = 0; c < channels; c++) for (int i = 0; i < anchors; i++) r[i * channels + c] = a[c * anchors + i];
+        return r;
+    }
+
+    /** Mean of the landmark x and y, used to follow a face from one detection to the next. */
+    static float[] centre(float[] lm) {
+        float x = 0, y = 0;
+        for (int i = 0; i < 5; i++) { x += lm[2 * i]; y += lm[2 * i + 1]; }
+        return new float[]{x / 5f, y / 5f};
+    }
+
+    // ------------------------------------------------------------------------------------------ blending
+
+    static float smooth(float a, float b, float x) {
+        float t = Math.max(0f, Math.min(1f, (x - a) / (b - a)));
+        return t * t * (3f - 2f * t);
+    }
+
+    /**
+     * How much of a face's restoration to show: it fades out as the restored texture ages (full until 200 ms, gone by 600 ms)
+     * and drops to about a third while the face's features move inside the face (a talking mouth).
+     */
+    static float faceWeight(float ageMs, float motion) {
+        float fresh = 1f - smooth(200f, 600f, ageMs);
+        float still = 1f - 0.65f * smooth(0.03f, 0.10f, motion);
+        return fresh * still;
+    }
+}

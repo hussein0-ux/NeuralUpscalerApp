@@ -127,6 +127,10 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private float splitPos = 0.5f;
     private int deblockPct = 0, blendPct = 0, satPct = 50, lumPct = 50;
     private int neuralPct = 100;   // 100 = model output only; lower blends the plain upscale back in (not part of the presets)
+    private int facePct = 0;       // face restoration strength; 0 = off, not part of the presets
+    private FaceRestorer faces;
+    private volatile boolean faceLoading;
+    private TextView faceInfoTv;
     private int skinPct = 0;       // synthetic skin texture; off by default, not part of the presets
     // Episodes: the videos of the chosen folder, sorted by name.
     private final List<Uri> folderUris = new ArrayList<>();
@@ -148,6 +152,38 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private final ActivityResultLauncher<String> lutImportPicker =
             registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> {
                 if (uri != null) importLut(uri);
+            });
+
+    private final ActivityResultLauncher<String> faceModelPicker =
+            registerForActivityResult(new ActivityResultContracts.GetMultipleContents(), uris -> {
+                if (uris == null || uris.isEmpty()) return;
+                faceLoading = true;
+                setFaceInfo("Copying face models...");
+                new Thread(() -> {
+                    try {
+                        java.io.File dir = new java.io.File(getFilesDir(), "face");
+                        if (!dir.exists() && !dir.mkdirs()) throw new java.io.IOException("Cannot create " + dir);
+                        for (android.net.Uri u : uris) {
+                            java.io.File tmp = new java.io.File(dir, "incoming.tmp");
+                            try (java.io.InputStream in = getContentResolver().openInputStream(u);
+                                 java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                                byte[] buf = new byte[1 << 20];
+                                int n;
+                                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                            }
+                            // YuNet is under a megabyte, GFPGAN is hundreds
+                            java.io.File dst = new java.io.File(dir, tmp.length() < 16L * 1048576 ? "yunet.tflite" : "gfpgan.tflite");
+                            if (dst.exists() && !dst.delete()) throw new java.io.IOException("Cannot replace " + dst.getName());
+                            if (!tmp.renameTo(dst)) throw new java.io.IOException("Cannot store " + dst.getName());
+                        }
+                    } catch (Exception e) {
+                        faceLoading = false;
+                        setFaceInfo("Could not copy the face models: " + e.getMessage());
+                        return;
+                    }
+                    faceLoading = false;
+                    runOnUiThread(() -> { closeFaces(); ensureFaces(); });
+                }).start();
             });
 
     private final ActivityResultLauncher<String> benchPicker =
@@ -337,6 +373,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     @Override
     protected void onDestroy() {
+        closeFaces();
         if (player != null) {
             player.release();
             player = null;
@@ -603,6 +640,16 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         benchBtn.setOnClickListener(v -> benchPicker.launch("*/*"));
         settingsContent.addView(benchBtn, index + 2, new LinearLayout.LayoutParams(lp));
 
+        MaterialButton faceBtn = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        faceBtn.setText("Load face models (pick gfpgan_fp16.tflite and yunet_fp16.tflite together)");
+        faceBtn.setOnClickListener(v -> faceModelPicker.launch("*/*"));
+        settingsContent.addView(faceBtn, index + 3, new LinearLayout.LayoutParams(lp));
+        faceInfoTv = new TextView(this);
+        faceInfoTv.setTextSize(12f);
+        faceInfoTv.setAlpha(0.7f);
+        faceInfoTv.setText("Face restoration: models not loaded. It adds detail to faces from a face-restoration network; it redraws features, so identity can drift.");
+        settingsContent.addView(faceInfoTv, index + 4, new LinearLayout.LayoutParams(lp));
+
         MaterialSwitch interpSw = new MaterialSwitch(this);
         interpSw.setText("Frame interpolation (2x frame rate)");
         interpSw.setChecked(interpOn);
@@ -737,7 +784,52 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         addLookRow(rows, "Luminance (50 = unchanged, +-1 stop)", lumPct, v -> lumPct = v);
         addRow(rows, "Neural strength (100 = model only, lower blends the plain upscale back in to cut the plastic look)", neuralPct, v -> neuralPct = v, false);
         addRow(rows, "Skin texture (adds fine pore-like detail to smooth skin tones; invented, not recovered)", skinPct, v -> skinPct = v, false);
+        addRow(rows, "Face restoration (0 = off; needs the two face models, uses the NPU, can cost smoothness)", facePct, v -> facePct = v, false);
         setupPresets();
+    }
+
+    private void setFaceInfo(String text) {
+        runOnUiThread(() -> { if (faceInfoTv != null) faceInfoTv.setText(text); });
+    }
+
+    private void closeFaces() {
+        if (faces != null) {
+            renderer.setFaces(null);
+            faces.close();
+            faces = null;
+        }
+    }
+
+    /** Loads the face models in the background once the slider is above 0 and both files are on the phone. */
+    private void ensureFaces() {
+        if (facePct <= 0 || faces != null || faceLoading) return;
+        final java.io.File dir = new java.io.File(getFilesDir(), "face");
+        final java.io.File gf = new java.io.File(dir, "gfpgan.tflite"), yn = new java.io.File(dir, "yunet.tflite");
+        if (!gf.exists() || !yn.exists()) return;
+        faceLoading = true;
+        setFaceInfo("Face restoration: loading models...");
+        new Thread(() -> {
+            try {
+                final FaceRestorer f = new FaceRestorer(this, gf, yn, this::setFaceInfo);
+                runOnUiThread(() -> {
+                    faceLoading = false;
+                    if (isDestroyed() || faces != null) { f.close(); return; }
+                    faces = f;
+                    renderer.setFaces(f);
+                    pollFaceInfo();
+                });
+            } catch (Throwable t) {
+                faceLoading = false;
+                setFaceInfo("Face restoration unavailable: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            }
+        }).start();
+    }
+
+    private void pollFaceInfo() {
+        if (faces == null || faceInfoTv == null) return;
+        if (faces.hasFailed()) return;   // the worker already reported why
+        faceInfoTv.setText("Face restoration on. " + faces.info());
+        faceInfoTv.postDelayed(this::pollFaceInfo, 700);
     }
 
     private void addLookRow(LinearLayout parent, String label, int initialPct, java.util.function.IntConsumer set) {
@@ -845,6 +937,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         renderer.setGrade(satPct / 50f, (lumPct - 50) / 50f);
         renderer.setNeuralBlend(1f - neuralPct / 100f);
         renderer.setSkin(skinPct / 100f);
+        renderer.setFaceAmount(facePct / 100f);
+        ensureFaces();
     }
 
     private void syncSettingsUi() {
@@ -893,6 +987,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         blendPct = prefs.getInt("blendPct", 0);
         neuralPct = prefs.getInt("neuralPct", 100);
         skinPct = prefs.getInt("skinPct", 0);
+        facePct = prefs.getInt("facePct", 0);
         satPct = prefs.getInt("satPct", 50);
         lumPct = prefs.getInt("lumPct", 50);
         lutPct = prefs.getInt("lutPct", 100);
@@ -924,6 +1019,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .putInt("blendPct", blendPct)
                 .putInt("neuralPct", neuralPct)
                 .putInt("skinPct", skinPct)
+                .putInt("facePct", facePct)
                 .putInt("satPct", satPct)
                 .putInt("lumPct", lumPct)
                 .putInt("lutPct", lutPct)

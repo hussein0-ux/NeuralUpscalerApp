@@ -160,6 +160,22 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private volatile float lutAmt = 1f, clarity, vibrance, aaAmt, ditherAmt, detailAmt;
     private volatile float denoiseAmt, grainAmt, debandAmt, temporalAmt;
     private volatile float skinAmt;   // synthetic skin texture, 0 = off
+
+    // ---- face restoration overlay (FaceRestorer): detail from the restored face is added to the picture inside the face mask ----
+    private volatile FaceRestorer faces;
+    private volatile float faceAmt;                 // 0 = off
+    private int progFace;
+    private boolean faceProgFailed;
+    private int capFbo, capTex, capW, capH;
+    private ByteBuffer capBuf;
+    private ByteBuffer faceBuf;
+    private final int[] faceTex = new int[FaceRestorer.MAX_FACES];
+    private final int[] faceSlotId = new int[FaceRestorer.MAX_FACES];
+    private final int[] faceSlotVer = new int[FaceRestorer.MAX_FACES];
+    private long faceClock;                         // video time of the newest frame, ns
+
+    public void setFaces(FaceRestorer f) { this.faces = f; }
+    public void setFaceAmount(float amount) { this.faceAmt = clamp01(amount); }
     private volatile boolean compare; // true = show the video without denoise, cleanup or look (hold-to-compare)
     private int histFbo, histTex, histW, histH; // previous OES-copy output, for the temporal denoise
     private boolean histValid, histGap;
@@ -365,6 +381,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         srFbo[0] = 0; srFbo[1] = 0; srTexRing[0] = 0; srTexRing[1] = 0; srValid[0] = false; srValid[1] = false; srW = 0; srH = 0;
         interpWasOn = false; havePrev = false; lastShown = -1; prevGray = null; timerGen++;
         progPack = 0; mdlFbo = 0; mdlTex = 0; packFbo = 0; packTex = 0; mdlW = 0; mdlH = 0; rgbTex = 0; rgbTexW = 0; rgbTexH = 0; rgbValid = false; npuPending = 0; baseInFlight = -1; baseShown = -1; baseFbo[0] = 0; baseFbo[1] = 0; baseTex[0] = 0; baseTex[1] = 0; baseW = 0; baseH = 0;
+        progFace = 0; faceProgFailed = false; capFbo = 0; capTex = 0; capW = 0; capH = 0; java.util.Arrays.fill(faceTex, 0); java.util.Arrays.fill(faceSlotId, 0); java.util.Arrays.fill(faceSlotVer, 0);
         progLook = 0; progClean = 0; progOesDn = 0; lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0;
         lutA.key = null; lutA.tex = 0; lutA.size = 0; lutB.key = null; lutB.tex = 0; lutB.size = 0; lookActive = false;
         histFbo = 0; histTex = 0; histW = 0; histH = 0; histValid = false; histGap = false;
@@ -468,6 +485,8 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 pairOk = tsNs <= 0 && havePrev;
             }
             lastTsNs = tsNs;
+            if (tsNs > 0) faceClock = tsNs; else faceClock += (long) ((dtMs > 0f ? dtMs : 41.7f) * 1e6f);
+            if (histGap && faces != null) faces.reset();
         }
 
         final boolean interp = interpActive(sw, sh);
@@ -514,6 +533,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 GLES30.glBlitFramebuffer(0, 0, fboW, fboH, 0, 0, fboW, fboH, GLES30.GL_COLOR_BUFFER_BIT, GLES30.GL_NEAREST);
                 histValid = true;
             }
+            if (newFrame) captureFaces();
             fboDirty = false;
 
             fpsCount++;
@@ -604,6 +624,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     }
 
     private void endScreen() {
+        drawFaces();
         if (!lookActive) return;
         lookActive = false;
         syncLut(lutA, lutKeyA, GLES20.GL_TEXTURE3);
@@ -1009,6 +1030,157 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     }
 
 
+    // ---------------------------------------------------------------------------------------------------
+    // Face restoration overlay. A small copy of the source frame goes to FaceRestorer whenever its worker is idle; each
+    // frame the tracked faces are drawn over the finished picture as added detail: (restored - blurred restored), through a
+    // soft face mask, scaled by strength and by how fresh and how rigid the face is. Signed detail is done with two
+    // blended passes (add the positive part, reverse-subtract the negative part), so the picture underneath is never read.
+    // ---------------------------------------------------------------------------------------------------
+    private static final String FACE_FRAG = "#version 300 es\n"
+            + "precision highp float;\n"
+            + "uniform highp sampler2D uFace;\n"
+            + "uniform vec2 uSurf;\n"
+            + "uniform vec2 uCap;\n"
+            + "uniform vec4 uM;\n"
+            + "uniform float uAmt;\n"
+            + "uniform float uSign;\n"
+            + "uniform float uLod;\n"
+            + "out vec4 outColor;\n"
+            + "void main() {\n"
+            + "  vec2 p = vec2(gl_FragCoord.x / uSurf.x, 1.0 - gl_FragCoord.y / uSurf.y) * uCap;\n"
+            + "  vec2 q = vec2(uM.x * p.x - uM.y * p.y + uM.z, uM.y * p.x + uM.x * p.y + uM.w);\n"
+            + "  float r = length((q - vec2(256.0, 288.0)) / vec2(190.0, 232.0));\n"
+            + "  float mask = 1.0 - smoothstep(0.62, 1.0, r);\n"
+            + "  if (mask <= 0.0) discard;\n"
+            + "  vec2 st = q / 512.0;\n"
+            + "  vec3 d = (texture(uFace, st).rgb - textureLod(uFace, st, uLod).rgb) * (mask * uAmt);\n"
+            + "  outColor = vec4(uSign > 0.0 ? max(d, 0.0) : max(-d, 0.0), 0.0);\n"
+            + "}\n";
+
+    /** Hands a small copy of the newest source frame to the face worker when it is idle. Runs on the GL thread. */
+    private void captureFaces() {
+        final FaceRestorer fr = faces;
+        if (fr == null || faceAmt <= 0f || compare || faceProgFailed || fboW <= 0 || fboH <= 0 || fr.hasFailed() || !fr.wantsFrame()) return;
+        if (progFace == 0) {
+            progFace = build("#version 300 es\n" + UP_VERT_BODY, FACE_FRAG);
+            if (progFace == 0) { faceProgFailed = true; return; }
+        }
+        final float s = Math.min(1f, Math.min(1280f / fboW, 720f / fboH));
+        final int cw = Math.max(8, Math.round(fboW * s)), ch = Math.max(8, Math.round(fboH * s));
+        try {
+            if (capFbo == 0 || capW != cw || capH != ch) {
+                if (capFbo != 0) { GLES20.glDeleteFramebuffers(1, new int[]{capFbo}, 0); GLES20.glDeleteTextures(1, new int[]{capTex}, 0); }
+                int[] a = makeFbo(cw, ch);
+                capFbo = a[0]; capTex = a[1]; capW = cw; capH = ch;
+                capBuf = ByteBuffer.allocateDirect(cw * ch * 4).order(ByteOrder.nativeOrder());
+            }
+        } catch (IllegalStateException e) {
+            Log.e(TAG, "Face capture target failed: " + e.getMessage());
+            capFbo = 0; capTex = 0; capW = 0; capH = 0;
+            faceProgFailed = true;
+            return;
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, fbo);
+        GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, capFbo);
+        GLES30.glBlitFramebuffer(0, 0, fboW, fboH, 0, 0, cw, ch, GLES30.GL_COLOR_BUFFER_BIT, s < 1f ? GLES30.GL_LINEAR : GLES30.GL_NEAREST);
+        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, capFbo);
+        capBuf.clear();
+        GLES20.glReadPixels(0, 0, cw, ch, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, capBuf);
+        capBuf.rewind();
+        capBuf.get(fr.captureBuffer(), 0, cw * ch * 4);
+        fr.submit(cw, ch, faceClock);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
+    }
+
+    private int faceSlot(int id, java.util.List<FaceRestorer.Face> all) {
+        for (int i = 0; i < faceSlotId.length; i++) if (faceSlotId[i] == id) return i;
+        for (int i = 0; i < faceSlotId.length; i++) {
+            boolean inUse = false;
+            for (FaceRestorer.Face f : all) if (f.id == faceSlotId[i]) { inUse = true; break; }
+            if (!inUse) { faceSlotId[i] = id; faceSlotVer[i] = -1; return i; }
+        }
+        return -1;
+    }
+
+    private void uploadFace(int slot, FaceRestorer.Face f) {
+        if (faceTex[slot] == 0) {
+            int[] id = new int[1];
+            GLES20.glGenTextures(1, id, 0);
+            faceTex[slot] = id[0];
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, id[0]);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR_MIPMAP_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        }
+        if (faceBuf == null) faceBuf = ByteBuffer.allocateDirect(FaceMath.FACE * FaceMath.FACE * 4).order(ByteOrder.nativeOrder());
+        faceBuf.clear();
+        faceBuf.put(f.rgba, 0, FaceMath.FACE * FaceMath.FACE * 4);
+        faceBuf.rewind();
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, faceTex[slot]);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, FaceMath.FACE, FaceMath.FACE, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, faceBuf);
+        GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D);
+        faceSlotVer[slot] = f.version;
+    }
+
+    /** Draws the restored-face detail into whatever target is bound (the look target or the screen). */
+    private void drawFaces() {
+        final FaceRestorer fr = faces;
+        if (fr == null || faceAmt <= 0f || progFace == 0 || compare || surfW <= 0 || surfH <= 0) return;
+        final java.util.List<FaceRestorer.Face> list = fr.snapshot(faceClock);
+        if (list.isEmpty()) return;
+        boolean armed = false;
+        for (FaceRestorer.Face f : list) {
+            final float w = faceAmt * FaceMath.faceWeight((faceClock - f.tRefresh) / 1e6f, f.motion);
+            if (w <= 0.01f) continue;
+            final int slot = faceSlot(f.id, list);
+            if (slot < 0) continue;
+            if (faceSlotVer[slot] != f.version) uploadFace(slot, f);
+
+            // screen box of the mask (face-space rectangle around the ellipse), to keep the fill small
+            float x0 = Float.MAX_VALUE, y0 = Float.MAX_VALUE, x1 = -Float.MAX_VALUE, y1 = -Float.MAX_VALUE;
+            final float[][] corners = {{66f, 56f}, {446f, 56f}, {66f, 520f}, {446f, 520f}};
+            for (float[] c : corners) {
+                float[] p = FaceMath.faceToFrame(f.pose, c[0], c[1]);
+                float sx = p[0] / f.capW * surfW, sy = (1f - p[1] / f.capH) * surfH;
+                x0 = Math.min(x0, sx); x1 = Math.max(x1, sx); y0 = Math.min(y0, sy); y1 = Math.max(y1, sy);
+            }
+            final int bx = Math.max(0, (int) x0 - 2), by = Math.max(0, (int) y0 - 2);
+            final int bw = Math.min(surfW, (int) x1 + 3) - bx, bh = Math.min(surfH, (int) y1 + 3) - by;
+            if (bw <= 0 || bh <= 0) continue;
+
+            if (!armed) {
+                armed = true;
+                GLES20.glUseProgram(progFace);
+                GLES20.glEnable(GLES20.GL_BLEND);
+                GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE);
+                GLES20.glColorMask(true, true, true, false);
+                GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
+                GLES20.glUniform1i(GLES20.glGetUniformLocation(progFace, "uFace"), 0);
+                GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uSurf"), surfW, surfH);
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uLod"), 3f);
+            }
+            GLES20.glScissor(bx, by, bw, bh);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, faceTex[slot]);
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uCap"), f.capW, f.capH);
+            GLES20.glUniform4f(GLES20.glGetUniformLocation(progFace, "uM"), f.pose[0], f.pose[1], f.pose[2], f.pose[3]);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uAmt"), w);
+            GLES20.glBlendEquation(GLES20.GL_FUNC_ADD);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uSign"), 1f);
+            drawQuad();
+            GLES20.glBlendEquation(GLES20.GL_FUNC_REVERSE_SUBTRACT);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uSign"), -1f);
+            drawQuad();
+        }
+        if (armed) {
+            GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+            GLES20.glBlendEquation(GLES20.GL_FUNC_ADD);
+            GLES20.glDisable(GLES20.GL_BLEND);
+            GLES20.glColorMask(true, true, true, true);
+        }
+    }
+
     private int[] makeFbo(int w, int h) {
         int[] ids = new int[1];
         GLES20.glGenTextures(1, ids, 0);
@@ -1152,6 +1324,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                     npuPending = ++frameSeq;
                     baseInFlight = baseMix > 0f ? captureBase(fboW != mw || fboH != mh, mw, mh) : -1;
                 }
+                if (res == null && faces != null && faces.isBusy()) faces.backOff();
                 if (res != null)
                     missStreak = 0;
                 else if (++missStreak >= 12)
