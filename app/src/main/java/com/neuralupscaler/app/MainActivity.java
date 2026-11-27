@@ -127,6 +127,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private float splitPos = 0.5f;
     private int deblockPct = 0, blendPct = 0, satPct = 50, lumPct = 50;
     private int neuralPct = 100;   // 100 = model output only; lower blends the plain upscale back in (not part of the presets)
+    private int invPct = 70;        // face invention: how much of the face is replaced by the restored one
     private int facePct = 0;       // face restoration strength; 0 = off, not part of the presets
     private FaceRestorer faces;
     private volatile boolean faceLoading;
@@ -785,6 +786,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         addRow(rows, "Neural strength (100 = model only, lower blends the plain upscale back in to cut the plastic look)", neuralPct, v -> neuralPct = v, false);
         addRow(rows, "Skin texture (adds fine pore-like detail to smooth skin tones; invented, not recovered)", skinPct, v -> skinPct = v, false);
         addRow(rows, "Face restoration (0 = off; needs the two face models, uses the NPU, can cost smoothness)", facePct, v -> facePct = v, false);
+        addRow(rows, "Face invention (0 = only add real fine detail, 100 = replace the face, hair edge and jaw with the restored one; can look wrong)", invPct, v -> invPct = v, false);
         setupPresets();
     }
 
@@ -938,6 +940,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         renderer.setNeuralBlend(1f - neuralPct / 100f);
         renderer.setSkin(skinPct / 100f);
         renderer.setFaceAmount(facePct / 100f);
+        renderer.setFaceReplace(invPct / 100f);
         ensureFaces();
     }
 
@@ -988,6 +991,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         neuralPct = prefs.getInt("neuralPct", 100);
         skinPct = prefs.getInt("skinPct", 0);
         facePct = prefs.getInt("facePct", 0);
+        invPct = prefs.getInt("invPct", 70);
         satPct = prefs.getInt("satPct", 50);
         lumPct = prefs.getInt("lumPct", 50);
         lutPct = prefs.getInt("lutPct", 100);
@@ -1020,6 +1024,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .putInt("neuralPct", neuralPct)
                 .putInt("skinPct", skinPct)
                 .putInt("facePct", facePct)
+                .putInt("invPct", invPct)
                 .putInt("satPct", satPct)
                 .putInt("lumPct", lumPct)
                 .putInt("lutPct", lutPct)

@@ -176,6 +176,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     public void setFaces(FaceRestorer f) { this.faces = f; }
     public void setFaceAmount(float amount) { this.faceAmt = clamp01(amount); }
+    /** 0 = only add the restored face's fine detail, 1 = replace the face with the restored one (invention). */
+    public void setFaceReplace(float rep) { this.faceRep = clamp01(rep); }
+    private volatile float faceRep;
     private volatile boolean compare; // true = show the video without denoise, cleanup or look (hold-to-compare)
     private int histFbo, histTex, histW, histH; // previous OES-copy output, for the temporal denoise
     private boolean histValid, histGap;
@@ -1045,15 +1048,19 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             + "uniform float uAmt;\n"
             + "uniform float uSign;\n"
             + "uniform float uLod;\n"
+            + "uniform vec2 uRad;\n"
+            + "uniform float uMode;\n"
             + "out vec4 outColor;\n"
             + "void main() {\n"
             + "  vec2 p = vec2(gl_FragCoord.x / uSurf.x, 1.0 - gl_FragCoord.y / uSurf.y) * uCap;\n"
             + "  vec2 q = vec2(uM.x * p.x - uM.y * p.y + uM.z, uM.y * p.x + uM.x * p.y + uM.w);\n"
-            + "  float r = length((q - vec2(256.0, 288.0)) / vec2(190.0, 232.0));\n"
+            + "  float r = length((q - vec2(256.0, 282.0)) / uRad);\n"
             + "  float mask = 1.0 - smoothstep(0.62, 1.0, r);\n"
             + "  if (mask <= 0.0) discard;\n"
             + "  vec2 st = q / 512.0;\n"
-            + "  vec3 d = (texture(uFace, st).rgb - textureLod(uFace, st, uLod).rgb) * (mask * uAmt);\n"
+            + "  vec3 col = texture(uFace, st).rgb;\n"
+            + "  if (uMode > 0.5) { outColor = vec4(col, mask * uAmt); return; }\n"
+            + "  vec3 d = (col - textureLod(uFace, st, uLod).rgb) * (mask * uAmt);\n"
             + "  outColor = vec4(uSign > 0.0 ? max(d, 0.0) : max(-d, 0.0), 0.0);\n"
             + "}\n";
 
@@ -1131,15 +1138,17 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (list.isEmpty()) return;
         boolean armed = false;
         for (FaceRestorer.Face f : list) {
-            final float w = faceAmt * FaceMath.faceWeight((faceClock - f.tRefresh) / 1e6f, f.motion);
-            if (w <= 0.01f) continue;
+            if (faceAmt * FaceMath.faceWeight((faceClock - f.tRefresh) / 1e6f, f.motion) <= 0.01f) continue;
             final int slot = faceSlot(f.id, list);
             if (slot < 0) continue;
             if (faceSlotVer[slot] != f.version) uploadFace(slot, f);
 
             // screen box of the mask (face-space rectangle around the ellipse), to keep the fill small
+            final float rep = faceRep;
+            final float[] rect = FaceMath.maskRect(rep);
+            final float[] rad = FaceMath.maskRadii(rep);
             float x0 = Float.MAX_VALUE, y0 = Float.MAX_VALUE, x1 = -Float.MAX_VALUE, y1 = -Float.MAX_VALUE;
-            final float[][] corners = {{66f, 56f}, {446f, 56f}, {66f, 520f}, {446f, 520f}};
+            final float[][] corners = {{rect[0], rect[1]}, {rect[2], rect[1]}, {rect[0], rect[3]}, {rect[2], rect[3]}};
             for (float[] c : corners) {
                 float[] p = FaceMath.faceToFrame(f.pose, c[0], c[1]);
                 float sx = p[0] / f.capW * surfW, sy = (1f - p[1] / f.capH) * surfH;
@@ -1153,7 +1162,6 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 armed = true;
                 GLES20.glUseProgram(progFace);
                 GLES20.glEnable(GLES20.GL_BLEND);
-                GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE);
                 GLES20.glColorMask(true, true, true, false);
                 GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
                 GLES20.glUniform1i(GLES20.glGetUniformLocation(progFace, "uFace"), 0);
@@ -1165,17 +1173,32 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, faceTex[slot]);
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uCap"), f.capW, f.capH);
             GLES20.glUniform4f(GLES20.glGetUniformLocation(progFace, "uM"), f.pose[0], f.pose[1], f.pose[2], f.pose[3]);
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uAmt"), w);
-            GLES20.glBlendEquation(GLES20.GL_FUNC_ADD);
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uSign"), 1f);
-            drawQuad();
-            GLES20.glBlendEquation(GLES20.GL_FUNC_REVERSE_SUBTRACT);
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uSign"), -1f);
-            drawQuad();
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uRad"), rad[0], rad[1]);
+            final float[] strength = FaceMath.passStrengths(faceAmt, rep, FaceMath.faceWeight((faceClock - f.tRefresh) / 1e6f, f.motion));
+
+            if (strength[0] > 0.01f) {          // replace pass: ordinary alpha blend of the restored face
+                GLES20.glBlendEquation(GLES20.GL_FUNC_ADD);
+                GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uMode"), 1f);
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uAmt"), strength[0]);
+                drawQuad();
+            }
+            if (strength[1] > 0.01f) {          // detail passes: add the positive part, subtract the negative part
+                GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE);
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uMode"), 0f);
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uAmt"), strength[1]);
+                GLES20.glBlendEquation(GLES20.GL_FUNC_ADD);
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uSign"), 1f);
+                drawQuad();
+                GLES20.glBlendEquation(GLES20.GL_FUNC_REVERSE_SUBTRACT);
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uSign"), -1f);
+                drawQuad();
+            }
         }
         if (armed) {
             GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
             GLES20.glBlendEquation(GLES20.GL_FUNC_ADD);
+            GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ZERO);
             GLES20.glDisable(GLES20.GL_BLEND);
             GLES20.glColorMask(true, true, true, true);
         }

@@ -24,8 +24,8 @@ import java.util.Map;
  */
 final class FaceRestorer implements AutoCloseable {
     static final int MAX_FACES = 3;
-    private static final float MIN_SCORE = 0.6f;
-    private static final float MIN_FACE_PX = 40f;           // widest side of the detection box, in capture pixels
+    private static final float MIN_SCORE = 0.5f;
+    private static final float MIN_FACE_PX = 28f;           // widest side of the detection box, in capture pixels
     private static final long DROP_AFTER_NS = 700_000_000L;  // a track unseen this long is forgotten
     private static final long MAX_AHEAD_NS = 250_000_000L;   // how far a pose is extrapolated past the newest detection
     private static final int MAX_GAP_MS = 400;

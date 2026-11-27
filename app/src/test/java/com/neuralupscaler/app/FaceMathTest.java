@@ -152,4 +152,25 @@ public class FaceMathTest {
         float[] self2 = FaceMath.fitSimilarity(a, c);
         assertTrue(FaceMath.residual(self2, a, c) > 1f);
     }
+
+    @Test public void maskGrowsWithInventionAndStaysInsideTheCrop() {
+        float[] small = FaceMath.maskRadii(0f), big = FaceMath.maskRadii(1f);
+        assertTrue(big[0] > small[0] && big[1] > small[1]);
+        assertEquals(190f, small[0], EPS);
+        assertEquals(240f, big[0], EPS);
+        float[] rect = FaceMath.maskRect(1f);
+        assertTrue(rect[0] >= 0f && rect[2] <= FaceMath.FACE);   // the sideways extent never leaves the 512 crop
+        assertTrue(rect[1] < rect[3]);
+    }
+
+    @Test public void passStrengthsTradeReplaceForExtraDetail() {
+        float[] none = FaceMath.passStrengths(0.8f, 0f, 1f);
+        assertEquals(0f, none[0], EPS);                 // no invention: only the detail pass
+        assertEquals(0.8f, none[1], EPS);
+        float[] full = FaceMath.passStrengths(1f, 1f, 1f);
+        assertEquals(1f, full[0], EPS);                 // full replacement
+        assertEquals(0.25f, full[1], EPS);              // plus a quarter of the extra detail
+        float[] stale = FaceMath.passStrengths(1f, 1f, 0.5f);
+        assertEquals(0.5f, stale[0], EPS);              // everything fades with age
+    }
 }

@@ -223,6 +223,30 @@ final class FaceMath {
         return new float[]{x / 5f, y / 5f};
     }
 
+    // ------------------------------------------------------------------------------------------ mask
+
+    static final float MASK_CX = 256f, MASK_CY = 282f;
+
+    /** Half-width and half-height (in face pixels) of the face mask: grows with the invention amount to take in hair and jaw. */
+    static float[] maskRadii(float rep) {
+        float r = Math.max(0f, Math.min(1f, rep));
+        return new float[]{190f + 50f * r, 232f + 18f * r};
+    }
+
+    /** Face-space rectangle {u0, v0, u1, v1} that contains the mask, with a small margin. */
+    static float[] maskRect(float rep) {
+        float[] r = maskRadii(rep);
+        return new float[]{MASK_CX - r[0] - 4f, MASK_CY - r[1] - 4f, MASK_CX + r[0] + 4f, MASK_CY + r[1] + 4f};
+    }
+
+    /** Strengths for the two passes at overall strength [amt], replace fraction [rep] and freshness weight [w]. */
+    static float[] passStrengths(float amt, float rep, float w) {
+        float replace = Math.max(0f, Math.min(1f, rep)) * Math.min(1f, amt) * w;
+        // the replaced face already carries the restored detail, so the extra detail pass drops to a quarter of its weight
+        float detail = amt * w * (1f - 0.75f * Math.max(0f, Math.min(1f, rep)));
+        return new float[]{replace, detail};
+    }
+
     // ------------------------------------------------------------------------------------------ blending
 
     static float smooth(float a, float b, float x) {
