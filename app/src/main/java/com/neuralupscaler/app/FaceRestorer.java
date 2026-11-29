@@ -41,10 +41,11 @@ final class FaceRestorer implements AutoCloseable {
         final int version;         // changes whenever [rgba] holds a new restoration
         final byte[] rgba;         // 512x512x4, top row first; never written after it is published
         final float motion;        // 0 = rigid, grows with mouth / eye movement
+        final float unseenMs;      // time since the detector last found this face
         final int capW, capH;      // frame size the pose refers to
-        Face(int id, float[] pose, long tRefresh, int version, byte[] rgba, float motion, int capW, int capH) {
+        Face(int id, float[] pose, long tRefresh, int version, byte[] rgba, float motion, float unseenMs, int capW, int capH) {
             this.id = id; this.pose = pose; this.tRefresh = tRefresh; this.version = version; this.rgba = rgba;
-            this.motion = motion; this.capW = capW; this.capH = capH;
+            this.motion = motion; this.unseenMs = unseenMs; this.capW = capW; this.capH = capH;
         }
     }
 
@@ -188,7 +189,7 @@ final class FaceRestorer implements AutoCloseable {
             for (Track t : tracks) {
                 if (t.texIdx < 0 || tNs - t.tSeen > DROP_AFTER_NS) continue;
                 float[] p = FaceMath.extrapolate(t.pose, t.prevPose, t.tPose, t.tPrev, tNs, MAX_AHEAD_NS);
-                r.add(new Face(t.id, p, t.tRefresh, t.version, t.tex[t.texIdx], t.motion, capW, capH));
+                r.add(new Face(t.id, p, t.tRefresh, t.version, t.tex[t.texIdx], t.motion, Math.max(0f, (tNs - t.tSeen) / 1e6f), capW, capH));
             }
         }
         return r;
@@ -289,11 +290,27 @@ final class FaceRestorer implements AutoCloseable {
         for (int i = tracks.size() - 1; i >= 0; i--) {
             if (ts - tracks.get(i).tSeen > DROP_AFTER_NS) tracks.remove(i);
         }
+        mergeDuplicateTracks();
         // keep the largest few
         while (tracks.size() > MAX_FACES) {
             int small = 0;
             for (int i = 1; i < tracks.size(); i++) if (tracks.get(i).size < tracks.get(small).size) small = i;
             tracks.remove(small);
+        }
+    }
+
+    /** Two tracks on one face (the detector flickered, or a nested box got through): keep the one that has a restoration. */
+    private void mergeDuplicateTracks() {
+        for (int i = 0; i < tracks.size(); i++) {
+            for (int j = tracks.size() - 1; j > i; j--) {
+                Track a = tracks.get(i), b = tracks.get(j);
+                float[] ca = FaceMath.centre(a.lm), cb = FaceMath.centre(b.lm);
+                float dist = (float) Math.hypot(ca[0] - cb[0], ca[1] - cb[1]);
+                if (dist >= 0.6f * Math.max(a.size, b.size)) continue;
+                boolean keepA = a.tRefresh > b.tRefresh || (a.tRefresh == b.tRefresh && a.size >= b.size);
+                if (keepA) { tracks.remove(j); }
+                else { tracks.remove(i); i--; break; }
+            }
         }
     }
 

@@ -70,7 +70,8 @@ final class FaceMath {
      */
     static float[] extrapolate(float[] last, float[] prev, long tLast, long tPrev, long t, long maxAhead) {
         if (prev == null || tLast <= tPrev) return last;
-        float k = (float) (Math.min(Math.max(t - tLast, 0L), maxAhead)) / (float) (tLast - tPrev);
+        // between the two detections this interpolates (k from -1 to 0), past the newest one it extrapolates (up to maxAhead)
+        float k = (float) (Math.min(Math.max(t - tLast, tPrev - tLast), maxAhead)) / (float) (tLast - tPrev);
         float[] r = new float[4];
         for (int i = 0; i < 4; i++) r[i] = last[i] + (last[i] - prev[i]) * k;
         if (r[0] * r[0] + r[1] * r[1] < 1e-8f) return last;
@@ -200,6 +201,26 @@ final class FaceMath {
         return u <= 0f ? 0f : inter / u;
     }
 
+    /**
+     * Two detections of the same face: heavy overlap, or one box mostly inside the other (a small box nested in a big one
+     * has a low IoU), or landmark centres that nearly coincide.
+     */
+    static boolean sameFace(float[] a, float[] b, float iouThr) {
+        float ix = Math.max(0f, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
+        float iy = Math.max(0f, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+        float inter = ix * iy;
+        float areaA = (a[2] - a[0]) * (a[3] - a[1]), areaB = (b[2] - b[0]) * (b[3] - b[1]);
+        float union = areaA + areaB - inter;
+        if (union > 0f && inter / union > iouThr) return true;
+        float smaller = Math.min(areaA, areaB);
+        if (smaller > 0f && inter / smaller > 0.6f) return true;
+        if (a.length < 15 || b.length < 15) return false;   // no landmarks to compare
+        float ax = 0, ay = 0, bx = 0, by = 0;
+        for (int i = 0; i < 5; i++) { ax += a[5 + 2 * i]; ay += a[6 + 2 * i]; bx += b[5 + 2 * i]; by += b[6 + 2 * i]; }
+        float dist = (float) Math.hypot((ax - bx) / 5f, (ay - by) / 5f);
+        return dist < 0.4f * Math.max(a[2] - a[0], b[2] - b[0]);
+    }
+
     /** Greedy non-maximum suppression, best score first. */
     static List<float[]> nms(List<float[]> dets, float iouThr) {
         List<float[]> sorted = new ArrayList<>(dets);
@@ -207,7 +228,7 @@ final class FaceMath {
         List<float[]> keep = new ArrayList<>();
         for (float[] d : sorted) {
             boolean ok = true;
-            for (float[] k : keep) if (iou(d, k) > iouThr) { ok = false; break; }
+            for (float[] k : keep) if (sameFace(d, k, iouThr)) { ok = false; break; }
             if (ok) keep.add(d);
         }
         return keep;
@@ -260,11 +281,13 @@ final class FaceMath {
 
     /**
      * How much of a face's restoration to show: it fades out as the restored texture ages (full until 200 ms, gone by 600 ms)
-     * and drops to about a third while the face's features move inside the face (a talking mouth).
+     * and drops to about a third while the face's features move inside the face (a talking mouth). A face that has not been
+     * detected for [unseenMs] fades out quickly, so a lost track never lingers next to a new one.
      */
-    static float faceWeight(float ageMs, float motion) {
-        float fresh = 1f - smooth(200f, 600f, ageMs);
+    static float faceWeight(float ageMs, float motion, float unseenMs) {
+        float fresh = 1f - smooth(200f, 600f, Math.max(0f, ageMs));
         float still = 1f - 0.65f * smooth(0.03f, 0.10f, motion);
-        return fresh * still;
+        float found = 1f - smooth(120f, 350f, Math.max(0f, unseenMs));   // a face the detector lost fades out within a third of a second
+        return fresh * still * found;
     }
 }

@@ -179,6 +179,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     /** 0 = only add the restored face's fine detail, 1 = replace the face with the restored one (invention). */
     public void setFaceReplace(float rep) { this.faceRep = clamp01(rep); }
     private volatile float faceRep;
+    /** How far the shown picture trails the newest decoded frame (generated frames and the neural pipeline hold it back). */
+    public void setPictureLagMs(float ms) { this.pictureLagMs = Math.max(0f, ms); }
+    private volatile float pictureLagMs = 80f;
     private volatile boolean compare; // true = show the video without denoise, cleanup or look (hold-to-compare)
     private int histFbo, histTex, histW, histH; // previous OES-copy output, for the temporal denoise
     private boolean histValid, histGap;
@@ -1134,11 +1137,12 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private void drawFaces() {
         final FaceRestorer fr = faces;
         if (fr == null || faceAmt <= 0f || progFace == 0 || compare || surfW <= 0 || surfH <= 0) return;
-        final java.util.List<FaceRestorer.Face> list = fr.snapshot(faceClock);
+        final long shownClock = faceClock - (long) (pictureLagMs * 1e6f);
+        final java.util.List<FaceRestorer.Face> list = fr.snapshot(shownClock);
         if (list.isEmpty()) return;
         boolean armed = false;
         for (FaceRestorer.Face f : list) {
-            if (faceAmt * FaceMath.faceWeight((faceClock - f.tRefresh) / 1e6f, f.motion) <= 0.01f) continue;
+            if (faceAmt * FaceMath.faceWeight((shownClock - f.tRefresh) / 1e6f, f.motion, f.unseenMs) <= 0.01f) continue;
             final int slot = faceSlot(f.id, list);
             if (slot < 0) continue;
             if (faceSlotVer[slot] != f.version) uploadFace(slot, f);
@@ -1174,7 +1178,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uCap"), f.capW, f.capH);
             GLES20.glUniform4f(GLES20.glGetUniformLocation(progFace, "uM"), f.pose[0], f.pose[1], f.pose[2], f.pose[3]);
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uRad"), rad[0], rad[1]);
-            final float[] strength = FaceMath.passStrengths(faceAmt, rep, FaceMath.faceWeight((faceClock - f.tRefresh) / 1e6f, f.motion));
+            final float[] strength = FaceMath.passStrengths(faceAmt, rep, FaceMath.faceWeight((shownClock - f.tRefresh) / 1e6f, f.motion, f.unseenMs));
 
             if (strength[0] > 0.01f) {          // replace pass: ordinary alpha blend of the restored face
                 GLES20.glBlendEquation(GLES20.GL_FUNC_ADD);

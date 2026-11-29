@@ -961,6 +961,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         renderer.setSkin(skinPct / 100f);
         renderer.setFaceAmount(facePct / 100f);
         audioDelay.setDelayMs(avPct * 2);
+        renderer.setPictureLagMs(avPct * 2);   // the same lag that the sound is delayed by: faces are placed where the picture is
         renderer.setFaceReplace(invPct / 100f);
         ensureFaces();
     }

@@ -121,6 +121,39 @@ public class FaceMathTest {
         assertEquals(0.8f, kept.get(1)[4], EPS);
     }
 
+    private static float[] det(float x0, float y0, float x1, float y1, float score, float cx, float cy) {
+        float[] d = new float[15];
+        d[0] = x0; d[1] = y0; d[2] = x1; d[3] = y1; d[4] = score;
+        for (int i = 0; i < 5; i++) { d[5 + 2 * i] = cx; d[6 + 2 * i] = cy; }
+        return d;
+    }
+
+    @Test public void nmsDropsABoxNestedInsideABigOne() {
+        List<float[]> in = new ArrayList<>();
+        in.add(det(0, 0, 100, 100, 0.9f, 50, 50));
+        in.add(det(30, 30, 70, 70, 0.8f, 50, 50));    // IoU 0.16 but fully inside
+        assertEquals(1, FaceMath.nms(in, 0.3f).size());
+    }
+
+    @Test public void nmsDropsBoxesWithTheSameLandmarkCentre() {
+        List<float[]> in = new ArrayList<>();
+        in.add(det(0, 0, 100, 100, 0.9f, 50, 50));
+        in.add(det(40, -20, 140, 80, 0.8f, 52, 51));
+        assertEquals(1, FaceMath.nms(in, 0.5f).size());
+    }
+
+    @Test public void nmsKeepsTwoSeparateFaces() {
+        List<float[]> in = new ArrayList<>();
+        in.add(det(0, 0, 100, 100, 0.9f, 50, 50));
+        in.add(det(300, 0, 400, 100, 0.8f, 350, 50));
+        assertEquals(2, FaceMath.nms(in, 0.3f).size());
+    }
+
+    @Test public void lostFacesFadeOut() {
+        assertEquals(1f, FaceMath.faceWeight(0f, 0f, 100f), EPS);
+        assertEquals(0f, FaceMath.faceWeight(0f, 0f, 400f), EPS);
+    }
+
     @Test public void channelsFirstIsTransposed() {
         float[] cf = {1, 2, 3, 10, 20, 30};     // 2 channels, 3 anchors
         float[] rm = FaceMath.channelsFirstToRowMajor(cf, 3, 2);
@@ -131,16 +164,17 @@ public class FaceMathTest {
         float[] last = {1f, 0f, 10f, 0f}, prev = {1f, 0f, 0f, 0f};
         assertEquals(15f, FaceMath.extrapolate(last, prev, 100, 0, 150, 1000)[2], EPS);
         assertEquals(12f, FaceMath.extrapolate(last, prev, 100, 0, 150, 20)[2], EPS);     // capped
-        assertEquals(10f, FaceMath.extrapolate(last, prev, 100, 0, 50, 1000)[2], EPS);    // never backwards
+        assertEquals(5f, FaceMath.extrapolate(last, prev, 100, 0, 50, 1000)[2], EPS);     // between detections: interpolates
+        assertEquals(0f, FaceMath.extrapolate(last, prev, 100, 0, -500, 1000)[2], EPS);  // never before the previous detection
         assertSame(last, FaceMath.extrapolate(last, null, 100, 0, 150, 1000));
     }
 
     @Test public void weightFadesWithAgeAndMotion() {
-        assertEquals(1f, FaceMath.faceWeight(0f, 0f), EPS);
-        assertEquals(1f, FaceMath.faceWeight(200f, 0f), EPS);
-        assertEquals(0f, FaceMath.faceWeight(600f, 0f), EPS);
-        assertEquals(0.35f, FaceMath.faceWeight(0f, 0.5f), EPS);
-        assertTrue(FaceMath.faceWeight(400f, 0.05f) < FaceMath.faceWeight(400f, 0f));
+        assertEquals(1f, FaceMath.faceWeight(0f, 0f, 0f), EPS);
+        assertEquals(1f, FaceMath.faceWeight(200f, 0f, 0f), EPS);
+        assertEquals(0f, FaceMath.faceWeight(600f, 0f, 0f), EPS);
+        assertEquals(0.35f, FaceMath.faceWeight(0f, 0.5f, 0f), EPS);
+        assertTrue(FaceMath.faceWeight(400f, 0.05f, 0f) < FaceMath.faceWeight(400f, 0f, 0f));
     }
 
     @Test public void rigidMotionHasNoResidualButMouthMotionDoes() {
