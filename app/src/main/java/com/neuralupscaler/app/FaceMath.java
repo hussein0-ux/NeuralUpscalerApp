@@ -284,10 +284,43 @@ final class FaceMath {
      * and drops to about a third while the face's features move inside the face (a talking mouth). A face that has not been
      * detected for [unseenMs] fades out quickly, so a lost track never lingers next to a new one.
      */
-    static float faceWeight(float ageMs, float motion, float unseenMs) {
+    /**
+     * How well the restored face [out] lines up with the real crop [in] (both RGB planes in [-1, 1], 512x512): Pearson
+     * correlation of 8x8-block luma inside the face ellipse. A restoration that kept the picture's structure scores near 1;
+     * one that moved the features (side-on faces pulled toward a front-on layout) scores clearly lower and shows as a second
+     * contour over the real face.
+     */
+    static float agreement(float[] in, float[] out) {
+        final int plane = FACE * FACE, B = 8, G = FACE / B;
+        final float rx = 176f, ry = 214f;
+        double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0; int n = 0;
+        for (int gy = 0; gy < G; gy++) {
+            for (int gx = 0; gx < G; gx++) {
+                float dx = (gx * B + B / 2f - MASK_CX) / rx, dy = (gy * B + B / 2f - MASK_CY) / ry;
+                if (dx * dx + dy * dy > 1f) continue;
+                double a = 0, b = 0;
+                for (int y = 0; y < B; y++) for (int x = 0; x < B; x++) {
+                    int o = (gy * B + y) * FACE + gx * B + x;
+                    a += 0.299f * in[o] + 0.587f * in[plane + o] + 0.114f * in[2 * plane + o];
+                    b += 0.299f * out[o] + 0.587f * out[plane + o] + 0.114f * out[2 * plane + o];
+                }
+                a /= B * B; b /= B * B;
+                sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b; n++;
+            }
+        }
+        if (n < 8) return 0f;
+        double va = saa - sa * sa / n, vb = sbb - sb * sb / n, cov = sab - sa * sb / n;
+        if (va < 1e-6 || vb < 1e-6) return 1f;      // a flat crop has no structure to disagree about
+        return (float) (cov / Math.sqrt(va * vb));
+    }
+
+    /** 0 when the restoration does not line up with the picture, 1 when it does. */
+    static float matchWeight(float match) { return smooth(0.88f, 0.97f, match); }
+
+    static float faceWeight(float ageMs, float motion, float unseenMs, float match) {
         float fresh = 1f - smooth(200f, 600f, Math.max(0f, ageMs));
         float still = 1f - 0.65f * smooth(0.03f, 0.10f, motion);
         float found = 1f - smooth(120f, 350f, Math.max(0f, unseenMs));   // a face the detector lost fades out within a third of a second
-        return fresh * still * found;
+        return fresh * still * found * matchWeight(match);
     }
 }

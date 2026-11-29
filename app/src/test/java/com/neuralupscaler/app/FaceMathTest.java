@@ -149,9 +149,23 @@ public class FaceMathTest {
         assertEquals(2, FaceMath.nms(in, 0.3f).size());
     }
 
+    @Test public void agreementTellsAShiftedFaceFromAnAlignedOne() {
+        int plane = FaceMath.FACE * FaceMath.FACE;
+        float[] in = new float[3 * plane], same = new float[3 * plane], shifted = new float[3 * plane];
+        for (int y = 0; y < FaceMath.FACE; y++) for (int x = 0; x < FaceMath.FACE; x++) {
+            float v = (float) Math.sin(x / 23.0) * (float) Math.cos(y / 31.0);
+            float w = (float) Math.sin((x - 40) / 23.0) * (float) Math.cos(y / 31.0);
+            for (int c = 0; c < 3; c++) { in[c * plane + y * FaceMath.FACE + x] = v; same[c * plane + y * FaceMath.FACE + x] = 0.9f * v + 0.02f; shifted[c * plane + y * FaceMath.FACE + x] = w; }
+        }
+        assertTrue(FaceMath.agreement(in, same) > 0.99f);
+        assertTrue(FaceMath.agreement(in, shifted) < 0.88f);
+        assertEquals(1f, FaceMath.matchWeight(0.99f), EPS);
+        assertEquals(0f, FaceMath.matchWeight(0.80f), EPS);
+    }
+
     @Test public void lostFacesFadeOut() {
-        assertEquals(1f, FaceMath.faceWeight(0f, 0f, 100f), EPS);
-        assertEquals(0f, FaceMath.faceWeight(0f, 0f, 400f), EPS);
+        assertEquals(1f, FaceMath.faceWeight(0f, 0f, 100f, 1f), EPS);
+        assertEquals(0f, FaceMath.faceWeight(0f, 0f, 400f, 1f), EPS);
     }
 
     @Test public void channelsFirstIsTransposed() {
@@ -170,11 +184,11 @@ public class FaceMathTest {
     }
 
     @Test public void weightFadesWithAgeAndMotion() {
-        assertEquals(1f, FaceMath.faceWeight(0f, 0f, 0f), EPS);
-        assertEquals(1f, FaceMath.faceWeight(200f, 0f, 0f), EPS);
-        assertEquals(0f, FaceMath.faceWeight(600f, 0f, 0f), EPS);
-        assertEquals(0.35f, FaceMath.faceWeight(0f, 0.5f, 0f), EPS);
-        assertTrue(FaceMath.faceWeight(400f, 0.05f, 0f) < FaceMath.faceWeight(400f, 0f, 0f));
+        assertEquals(1f, FaceMath.faceWeight(0f, 0f, 0f, 1f), EPS);
+        assertEquals(1f, FaceMath.faceWeight(200f, 0f, 0f, 1f), EPS);
+        assertEquals(0f, FaceMath.faceWeight(600f, 0f, 0f, 1f), EPS);
+        assertEquals(0.35f, FaceMath.faceWeight(0f, 0.5f, 0f, 1f), EPS);
+        assertTrue(FaceMath.faceWeight(400f, 0.05f, 0f, 1f) < FaceMath.faceWeight(400f, 0f, 0f, 1f));
     }
 
     @Test public void rigidMotionHasNoResidualButMouthMotionDoes() {

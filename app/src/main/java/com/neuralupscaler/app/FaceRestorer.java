@@ -42,10 +42,11 @@ final class FaceRestorer implements AutoCloseable {
         final byte[] rgba;         // 512x512x4, top row first; never written after it is published
         final float motion;        // 0 = rigid, grows with mouth / eye movement
         final float unseenMs;      // time since the detector last found this face
+        final float match;         // how well the restoration lines up with the picture (see FaceMath.agreement)
         final int capW, capH;      // frame size the pose refers to
-        Face(int id, float[] pose, long tRefresh, int version, byte[] rgba, float motion, float unseenMs, int capW, int capH) {
+        Face(int id, float[] pose, long tRefresh, int version, byte[] rgba, float motion, float unseenMs, float match, int capW, int capH) {
             this.id = id; this.pose = pose; this.tRefresh = tRefresh; this.version = version; this.rgba = rgba;
-            this.motion = motion; this.unseenMs = unseenMs; this.capW = capW; this.capH = capH;
+            this.motion = motion; this.unseenMs = unseenMs; this.match = match; this.capW = capW; this.capH = capH;
         }
     }
 
@@ -53,7 +54,7 @@ final class FaceRestorer implements AutoCloseable {
         int id;
         float[] pose, prevPose, lm;
         long tPose, tPrev, tSeen, tRefresh = Long.MIN_VALUE;
-        float size, motion;
+        float size, motion, match = 1f;
         final byte[][] tex = new byte[2][FaceMath.FACE * FaceMath.FACE * 4];
         int texIdx = -1, version;
     }
@@ -79,6 +80,7 @@ final class FaceRestorer implements AutoCloseable {
     private volatile boolean busy, running = true, failed, restoring;
     private volatile float gapMs = 0f;
     private volatile long lastDoneNs;
+    private volatile float lastMatch = 1f;
     private volatile float lastRunMs, lastDetMs;
     private volatile int facesSeen;
     private final List<Track> tracks = new ArrayList<>();
@@ -173,8 +175,8 @@ final class FaceRestorer implements AutoCloseable {
     boolean hasFailed() { return failed; }
 
     String info() {
-        return String.format(java.util.Locale.US, "faces %d | restore %.0f ms | detect %.0f ms | gap %.0f ms",
-                facesSeen, lastRunMs, lastDetMs, gapMs);
+        return String.format(java.util.Locale.US, "faces %d | restore %.0f ms | detect %.0f ms | gap %.0f ms | match %.2f",
+                facesSeen, lastRunMs, lastDetMs, gapMs, lastMatch);
     }
 
     /** Forget everything (seek, new video). */
@@ -189,7 +191,7 @@ final class FaceRestorer implements AutoCloseable {
             for (Track t : tracks) {
                 if (t.texIdx < 0 || tNs - t.tSeen > DROP_AFTER_NS) continue;
                 float[] p = FaceMath.extrapolate(t.pose, t.prevPose, t.tPose, t.tPrev, tNs, MAX_AHEAD_NS);
-                r.add(new Face(t.id, p, t.tRefresh, t.version, t.tex[t.texIdx], t.motion, Math.max(0f, (tNs - t.tSeen) / 1e6f), capW, capH));
+                r.add(new Face(t.id, p, t.tRefresh, t.version, t.tex[t.texIdx], t.motion, Math.max(0f, (tNs - t.tSeen) / 1e6f), t.match, capW, capH));
             }
         }
         return r;
@@ -252,8 +254,10 @@ final class FaceRestorer implements AutoCloseable {
         try { lastRunMs = net.run(in, out); } finally { restoring = false; }
         int next;
         synchronized (lock) { next = (pick.texIdx + 1) & 1; }
+        float match = FaceMath.agreement(in, out);
+        lastMatch = match;
         FaceMath.faceOutput(out, pick.tex[next]);          // the renderer may still read the other buffer
-        synchronized (lock) { pick.texIdx = next; pick.version++; pick.tRefresh = f.ts; }
+        synchronized (lock) { pick.texIdx = next; pick.version++; pick.tRefresh = f.ts; pick.match = match; }
     }
 
     private void updateTracks(List<float[]> dets, long ts) {

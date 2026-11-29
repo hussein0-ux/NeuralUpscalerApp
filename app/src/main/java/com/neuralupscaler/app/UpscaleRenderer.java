@@ -1142,7 +1142,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (list.isEmpty()) return;
         boolean armed = false;
         for (FaceRestorer.Face f : list) {
-            if (faceAmt * FaceMath.faceWeight((shownClock - f.tRefresh) / 1e6f, f.motion, f.unseenMs) <= 0.01f) continue;
+            if (faceAmt * FaceMath.faceWeight((shownClock - f.tRefresh) / 1e6f, f.motion, f.unseenMs, f.match) <= 0.01f) continue;
             final int slot = faceSlot(f.id, list);
             if (slot < 0) continue;
             if (faceSlotVer[slot] != f.version) uploadFace(slot, f);
@@ -1178,7 +1178,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uCap"), f.capW, f.capH);
             GLES20.glUniform4f(GLES20.glGetUniformLocation(progFace, "uM"), f.pose[0], f.pose[1], f.pose[2], f.pose[3]);
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uRad"), rad[0], rad[1]);
-            final float[] strength = FaceMath.passStrengths(faceAmt, rep, FaceMath.faceWeight((shownClock - f.tRefresh) / 1e6f, f.motion, f.unseenMs));
+            final float[] strength = FaceMath.passStrengths(faceAmt, rep, FaceMath.faceWeight((shownClock - f.tRefresh) / 1e6f, f.motion, f.unseenMs, f.match));
 
             if (strength[0] > 0.01f) {          // replace pass: ordinary alpha blend of the restored face
                 GLES20.glBlendEquation(GLES20.GL_FUNC_ADD);
