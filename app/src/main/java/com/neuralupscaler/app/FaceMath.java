@@ -255,7 +255,8 @@ final class FaceMath {
     /** Half-width and half-height (in face pixels) of the face mask: grows with the invention amount to take in hair and jaw. */
     static float[] maskRadii(float rep) {
         float r = Math.max(0f, Math.min(1f, rep));
-        return new float[]{190f + 50f * r, 232f + 18f * r};
+        // kept 2 px inside the texture: past its edge the sampler repeats the last row, which draws streaks
+        return new float[]{190f + 50f * r, Math.min(232f + 18f * r, FACE - 2f - MASK_CY)};
     }
 
     /** Face-space rectangle {u0, v0, u1, v1} that contains the mask, with a small margin. */

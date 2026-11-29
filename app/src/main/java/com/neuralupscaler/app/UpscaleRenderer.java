@@ -840,6 +840,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             r = flow.resultFor(iSeq);
         }
         boolean made = false;
+        if (r != null && r.cut && faces != null) faces.reset();   // a new shot: the faces followed so far are gone
         if (r != null && !r.cut && r.rgba != null) {
             final boolean nd = neuralMode && srValid[prevIdx] && srValid[cur];
             long wait = (target - System.nanoTime()) / 1_000_000L;
@@ -1102,17 +1103,17 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
     }
 
-    private int faceSlot(int id, java.util.List<FaceRestorer.Face> all) {
+    private int faceSlot(int id, java.util.List<FaceTracks.Face> all) {
         for (int i = 0; i < faceSlotId.length; i++) if (faceSlotId[i] == id) return i;
         for (int i = 0; i < faceSlotId.length; i++) {
             boolean inUse = false;
-            for (FaceRestorer.Face f : all) if (f.id == faceSlotId[i]) { inUse = true; break; }
+            for (FaceTracks.Face f : all) if (f.id == faceSlotId[i]) { inUse = true; break; }
             if (!inUse) { faceSlotId[i] = id; faceSlotVer[i] = -1; return i; }
         }
         return -1;
     }
 
-    private void uploadFace(int slot, FaceRestorer.Face f) {
+    private void uploadFace(int slot, FaceTracks.Face f) {
         if (faceTex[slot] == 0) {
             int[] id = new int[1];
             GLES20.glGenTextures(1, id, 0);
@@ -1138,10 +1139,10 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         final FaceRestorer fr = faces;
         if (fr == null || faceAmt <= 0f || progFace == 0 || compare || surfW <= 0 || surfH <= 0) return;
         final long shownClock = faceClock - (long) (pictureLagMs * 1e6f);
-        final java.util.List<FaceRestorer.Face> list = fr.snapshot(shownClock);
+        final java.util.List<FaceTracks.Face> list = fr.snapshot(shownClock);
         if (list.isEmpty()) return;
         boolean armed = false;
-        for (FaceRestorer.Face f : list) {
+        for (FaceTracks.Face f : list) {
             if (faceAmt * FaceMath.faceWeight((shownClock - f.tRefresh) / 1e6f, f.motion, f.unseenMs, f.match) <= 0.01f) continue;
             final int slot = faceSlot(f.id, list);
             if (slot < 0) continue;

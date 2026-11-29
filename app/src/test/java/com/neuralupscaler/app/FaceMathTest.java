@@ -163,6 +163,19 @@ public class FaceMathTest {
         assertEquals(0f, FaceMath.matchWeight(0.80f), EPS);
     }
 
+    /** A smooth face-like crop, and a restoration of it that is right everywhere except a bright vertical band. */
+    @Test public void aBandOfGarbageInsideAGoodRestorationIsRejected() {
+        int F = FaceMath.FACE, plane = F * F;
+        float[] in = new float[3 * plane], out = new float[3 * plane];
+        for (int y = 0; y < F; y++) for (int x = 0; x < F; x++) {
+            float v = 0.2f * (float) Math.sin(x / 40.0) + 0.3f * (float) Math.cos(y / 55.0) - 0.3f;   // dark, lit unevenly
+            boolean band = x >= 250 && x < 290 && y >= 100 && y < 400;                                   // ~12% of the face
+            for (int c = 0; c < 3; c++) { in[c * plane + y * F + x] = v; out[c * plane + y * F + x] = band ? 0.9f : v + 0.03f; }
+        }
+        float m = FaceMath.agreement(in, out);
+        assertEquals("a restoration with a bright band is not a restoration of this face", 0f, FaceMath.matchWeight(m), EPS);
+    }
+
     @Test public void lostFacesFadeOut() {
         assertEquals(1f, FaceMath.faceWeight(0f, 0f, 100f, 1f), EPS);
         assertEquals(0f, FaceMath.faceWeight(0f, 0f, 400f, 1f), EPS);
@@ -203,12 +216,22 @@ public class FaceMathTest {
 
     @Test public void maskGrowsWithInventionAndStaysInsideTheCrop() {
         float[] small = FaceMath.maskRadii(0f), big = FaceMath.maskRadii(1f);
-        assertTrue(big[0] > small[0] && big[1] > small[1]);
+        assertTrue(big[0] > small[0] && big[1] >= small[1]);   // vertical is capped by the texture
         assertEquals(190f, small[0], EPS);
         assertEquals(240f, big[0], EPS);
         float[] rect = FaceMath.maskRect(1f);
         assertTrue(rect[0] >= 0f && rect[2] <= FaceMath.FACE);   // the sideways extent never leaves the 512 crop
         assertTrue(rect[1] < rect[3]);
+    }
+
+    /** Past the texture edge the sampler repeats the last row or column, which draws streaks; the old mask reached y=532 at full invention. */
+    @Test public void maskNeverReachesPastTheTextureAtAnyInvention() {
+        for (float rep = 0f; rep <= 1.001f; rep += 0.1f) {
+            float[] r = FaceMath.maskRadii(rep);
+            assertTrue("bottom at rep " + rep, FaceMath.MASK_CY + r[1] <= FaceMath.FACE - 2f);
+            assertTrue("top at rep " + rep, FaceMath.MASK_CY - r[1] >= 2f);
+            assertTrue("sides at rep " + rep, FaceMath.MASK_CX + r[0] <= FaceMath.FACE - 2f && FaceMath.MASK_CX - r[0] >= 2f);
+        }
     }
 
     @Test public void passStrengthsTradeReplaceForExtraDetail() {
