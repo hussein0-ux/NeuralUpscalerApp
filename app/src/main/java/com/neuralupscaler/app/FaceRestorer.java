@@ -202,7 +202,9 @@ final class FaceRestorer implements AutoCloseable {
         try { lastRunMs = net.run(in, out); } finally { restoring = false; }
         float match = FaceMath.agreement(in, out);
         lastMatch = match;
-        FaceMath.faceOutput(out, pick.tex[pick.spare()]);       // the renderer may still read the other buffer
+        byte[] dst = pick.tex[pick.spare()];                    // the renderer may still read the other buffer
+        FaceMath.faceOutput(out, dst);
+        FaceMath.trustAlpha(in, out, dst);                      // where the restoration disagrees with the picture it becomes transparent
         tracks.publish(pick, f.epoch, f.ts, match);
     }
 

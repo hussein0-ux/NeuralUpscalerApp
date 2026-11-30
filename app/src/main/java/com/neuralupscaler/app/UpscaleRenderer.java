@@ -1062,9 +1062,10 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             + "  float mask = 1.0 - smoothstep(0.62, 1.0, r);\n"
             + "  if (mask <= 0.0) discard;\n"
             + "  vec2 st = q / 512.0;\n"
-            + "  vec3 col = texture(uFace, st).rgb;\n"
-            + "  if (uMode > 0.5) { outColor = vec4(col, mask * uAmt); return; }\n"
-            + "  vec3 d = (col - textureLod(uFace, st, uLod).rgb) * (mask * uAmt);\n"
+            + "  vec4 tx = texture(uFace, st);\n"   // alpha = how far the restoration is trusted here (FaceMath.trustAlpha)
+            + "  vec3 col = tx.rgb;\n"
+            + "  if (uMode > 0.5) { outColor = vec4(col, mask * uAmt * tx.a); return; }\n"
+            + "  vec3 d = (col - textureLod(uFace, st, uLod).rgb) * (mask * uAmt * tx.a);\n"
             + "  outColor = vec4(uSign > 0.0 ? max(d, 0.0) : max(-d, 0.0), 0.0);\n"
             + "}\n";
 

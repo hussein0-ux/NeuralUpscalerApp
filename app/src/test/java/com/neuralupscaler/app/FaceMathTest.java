@@ -176,6 +176,35 @@ public class FaceMathTest {
         assertEquals("a restoration with a bright band is not a restoration of this face", 0f, FaceMath.matchWeight(m), EPS);
     }
 
+    /** A skin-coloured disc (0.4 in [-1,1]) on a dark background (-0.6), centred at (cx, 256) with radius 150. */
+    private static float[] disc(float cx) {
+        int F = FaceMath.FACE, plane = F * F;
+        float[] a = new float[3 * plane];
+        for (int y = 0; y < F; y++) for (int x = 0; x < F; x++) {
+            float v = Math.hypot(x - cx, y - 256) < 150 ? 0.4f : -0.6f;
+            for (int c = 0; c < 3; c++) a[c * plane + y * F + x] = v;
+        }
+        return a;
+    }
+    private static int alphaAt(byte[] rgba, int x, int y) { return rgba[(y * FaceMath.FACE + x) * 4 + 3] & 255; }
+
+    @Test public void aRestoredContourDrawnElsewhereLosesItsTrust() {
+        byte[] rgba = new byte[FaceMath.FACE * FaceMath.FACE * 4];
+        FaceMath.trustAlpha(disc(256), disc(290), rgba);      // the restored jaw sits 34 px to the right of the real one
+        assertEquals("deep inside both: trusted", 255, alphaAt(rgba, 256, 256));
+        assertTrue("where the real face is but the restoration is background", alphaAt(rgba, 128, 256) < 40);
+        assertTrue("where the restoration drew skin over real background", alphaAt(rgba, 418, 256) < 40);
+    }
+
+    @Test public void aRestorationThatLinesUpKeepsFullTrustEvenWithNewDetailAndAToneShift() {
+        float[] in = disc(256), out = disc(256);
+        java.util.Random rnd = new java.util.Random(1);
+        for (int i = 0; i < out.length; i++) out[i] += 0.08f + (rnd.nextBoolean() ? 0.3f : -0.3f);   // grain-like invented detail plus a slight lift
+        byte[] rgba = new byte[FaceMath.FACE * FaceMath.FACE * 4];
+        FaceMath.trustAlpha(in, out, rgba);
+        for (int y = 40; y < 470; y += 37) for (int x = 40; x < 470; x += 41) assertTrue("at " + x + "," + y, alphaAt(rgba, x, y) >= 250);
+    }
+
     @Test public void lostFacesFadeOut() {
         assertEquals(1f, FaceMath.faceWeight(0f, 0f, 100f, 1f), EPS);
         assertEquals(0f, FaceMath.faceWeight(0f, 0f, 400f, 1f), EPS);

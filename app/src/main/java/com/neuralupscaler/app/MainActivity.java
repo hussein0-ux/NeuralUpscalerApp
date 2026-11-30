@@ -131,8 +131,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private float splitPos = 0.5f;
     private int deblockPct = 0, blendPct = 0, satPct = 50, lumPct = 50;
     private int neuralPct = 100;   // 100 = model output only; lower blends the plain upscale back in (not part of the presets)
-    private int invPct = 70;        // face invention: how much of the face is replaced by the restored one
-    private int facePct = 0;       // face restoration strength; 0 = off, not part of the presets
+    private int invPct = 100;       // face invention: how much of the face is replaced by the restored one
+    private int facePct = 100;      // face restoration strength; 0 = off, not part of the presets
     private FaceRestorer faces;
     private volatile boolean faceLoading;
     private TextView faceInfoTv;
@@ -1012,9 +1012,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         blendPct = prefs.getInt("blendPct", 0);
         neuralPct = prefs.getInt("neuralPct", 100);
         skinPct = prefs.getInt("skinPct", 0);
-        facePct = prefs.getInt("facePct", 0);
+        facePct = prefs.getInt("facePct2", 100);
         avPct = prefs.getInt("avPct", 40);
-        invPct = prefs.getInt("invPct", 70);
+        invPct = prefs.getInt("invPct2", 100);
         satPct = prefs.getInt("satPct", 50);
         lumPct = prefs.getInt("lumPct", 50);
         lutPct = prefs.getInt("lutPct", 100);
@@ -1046,9 +1046,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .putInt("blendPct", blendPct)
                 .putInt("neuralPct", neuralPct)
                 .putInt("skinPct", skinPct)
-                .putInt("facePct", facePct)
+                .putInt("facePct2", facePct)
                 .putInt("avPct", avPct)
-                .putInt("invPct", invPct)
+                .putInt("invPct2", invPct)
                 .putInt("satPct", satPct)
                 .putInt("lumPct", lumPct)
                 .putInt("lutPct", lutPct)

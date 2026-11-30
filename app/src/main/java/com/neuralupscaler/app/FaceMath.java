@@ -115,6 +115,47 @@ final class FaceMath {
     }
 
     /** GFPGAN output (RGB planes in [-1, 1]) to RGBA bytes, top row first. */
+    /**
+     * Per-pixel trust in the restored face, written into the alpha of [rgba]: full where its low-frequency look agrees with
+     * the real crop, falling to nothing where they disagree (a jaw, hairline or cheek the restoration drew somewhere else shows
+     * as a second contour over the real face). Fine detail the restoration adds averages out in the blur, so it is not penalised.
+     */
+    static void trustAlpha(float[] in, float[] out, byte[] rgba) {
+        final int plane = FACE * FACE;
+        float[] dev = new float[plane];                        // largest low-frequency colour difference over the channels
+        float[] d = new float[plane], tmp = new float[plane];
+        for (int c = 0; c < 3; c++) {
+            for (int i = 0; i < plane; i++) d[i] = out[c * plane + i] - in[c * plane + i];
+            boxBlur(d, tmp, 10);                               // signed, so zero-mean invented detail cancels
+            for (int i = 0; i < plane; i++) dev[i] = Math.max(dev[i], Math.abs(d[i]) * 0.5f);   // back to 0..1 units
+        }
+        for (int i = 0; i < plane; i++) dev[i] = 1f - smooth(0.08f, 0.20f, dev[i]);
+        boxBlur(dev, tmp, 6);                                  // soft edges, so the trusted area never ends in a seam
+        for (int i = 0; i < plane; i++) rgba[i * 4 + 3] = (byte) Math.round(Math.max(0f, Math.min(1f, dev[i])) * 255f);
+    }
+
+    /** In-place separable box blur of a FACE x FACE image, window 2r+1, edges clamped. [tmp] is scratch. */
+    static void boxBlur(float[] a, float[] tmp, int r) {
+        final int n = FACE;
+        final float inv = 1f / (2 * r + 1);
+        for (int y = 0; y < n; y++) {
+            float sum = 0f;
+            for (int k = -r; k <= r; k++) sum += a[y * n + Math.min(n - 1, Math.max(0, k))];
+            for (int x = 0; x < n; x++) {
+                tmp[y * n + x] = sum * inv;
+                sum += a[y * n + Math.min(n - 1, x + r + 1)] - a[y * n + Math.max(0, x - r)];
+            }
+        }
+        for (int x = 0; x < n; x++) {
+            float sum = 0f;
+            for (int k = -r; k <= r; k++) sum += tmp[Math.min(n - 1, Math.max(0, k)) * n + x];
+            for (int y = 0; y < n; y++) {
+                a[y * n + x] = sum * inv;
+                sum += tmp[Math.min(n - 1, y + r + 1) * n + x] - tmp[Math.max(0, y - r) * n + x];
+            }
+        }
+    }
+
     static void faceOutput(float[] chw, byte[] rgba) {
         final int plane = FACE * FACE;
         for (int i = 0; i < plane; i++) {
