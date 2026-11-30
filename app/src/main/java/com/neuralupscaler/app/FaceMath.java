@@ -356,6 +356,19 @@ final class FaceMath {
         return (float) (cov / Math.sqrt(va * vb));
     }
 
+    // Display-time trust. The restoration is a picture of the face as it was when it was made; by the time it is drawn the person
+    // may have moved, turned or been cut away from. Per pixel, its coarse look is compared with the coarse look of the frame
+    // it lands on, and it fades out where they differ. Calibrated on real footage (tools/replay): with these values the overlay
+    // never moves the low-frequency picture by more than ~0.15, where without the check whole second faces appeared (0.4 to 0.8).
+    static final float TRUST_LO = 0.02f, TRUST_HI = 0.05f;   // colour difference (0..1) where trust starts to fall / is gone
+    static final float TAP_FACE_PX = 15f;                    // spacing of the frame samples, in face pixels
+
+    /** 1 when the restored face agrees with the picture under it, 0 when it does not. [dev] is the largest channel difference, 0..1. */
+    static float displayTrust(float dev) { return 1f - smooth(TRUST_LO, TRUST_HI, dev); }
+
+    /** Spacing, in frame pixels, of the 3x3 samples that give the frame's coarse look for a face drawn with pose [m]. */
+    static float tapSpacing(float[] m) { return Math.max(2f, Math.min(12f, TAP_FACE_PX * framePixelsPerFacePixel(m))); }
+
     /** 0 when the restoration does not line up with the picture, 1 when it does. */
     static float matchWeight(float match) { return smooth(0.88f, 0.97f, match); }
 

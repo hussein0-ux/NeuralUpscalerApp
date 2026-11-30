@@ -205,6 +205,21 @@ public class FaceMathTest {
         for (int y = 40; y < 470; y += 37) for (int x = 40; x < 470; x += 41) assertTrue("at " + x + "," + y, alphaAt(rgba, x, y) >= 250);
     }
 
+    @Test public void displayTrustFallsWithColourDifference() {
+        assertEquals(1f, FaceMath.displayTrust(0f), EPS);
+        assertEquals(1f, FaceMath.displayTrust(FaceMath.TRUST_LO), EPS);
+        assertEquals(0f, FaceMath.displayTrust(FaceMath.TRUST_HI), EPS);
+        assertEquals(0f, FaceMath.displayTrust(0.5f), EPS);
+        float prev = 1f;
+        for (float d = 0f; d <= 0.1f; d += 0.005f) { float t = FaceMath.displayTrust(d); assertTrue(t <= prev + 1e-6f); prev = t; }
+    }
+
+    @Test public void frameSamplesSpreadWithTheFaceSizeWithinLimits() {
+        assertEquals(2f, FaceMath.tapSpacing(new float[]{50f, 0f, 0f, 0f}), EPS);        // tiny face: never below 2 px
+        assertEquals(12f, FaceMath.tapSpacing(new float[]{0.01f, 0f, 0f, 0f}), EPS);     // huge face: never above 12 px
+        assertEquals(15f * 0.5f, FaceMath.tapSpacing(new float[]{2f, 0f, 0f, 0f}), EPS); // 0.5 frame px per face px
+    }
+
     @Test public void lostFacesFadeOut() {
         assertEquals(1f, FaceMath.faceWeight(0f, 0f, 100f, 1f), EPS);
         assertEquals(0f, FaceMath.faceWeight(0f, 0f, 400f, 1f), EPS);

@@ -1046,6 +1046,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private static final String FACE_FRAG = "#version 300 es\n"
             + "precision highp float;\n"
             + "uniform highp sampler2D uFace;\n"
+            + "uniform highp sampler2D uFrame;\n"   // the newest source frame, top row first
+            + "uniform float uTap;\n"              // spacing of the frame samples, frame px
+            + "uniform vec2 uTrust;\n"             // colour difference where trust starts to fall / is gone
             + "uniform vec2 uSurf;\n"
             + "uniform vec2 uCap;\n"
             + "uniform vec4 uM;\n"
@@ -1062,10 +1065,16 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             + "  float mask = 1.0 - smoothstep(0.62, 1.0, r);\n"
             + "  if (mask <= 0.0) discard;\n"
             + "  vec2 st = q / 512.0;\n"
+            // Display-time trust (FaceMath.displayTrust): the restoration is how the face looked when it was made. Where its coarse
+            // look differs from the frame under it (the person moved, the shot changed) it fades out instead of showing as a second face.
+            + "  vec3 fl = vec3(0.0);\n"
+            + "  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) fl += texture(uFrame, (p + uTap * vec2(float(i), float(j))) / uCap).rgb;\n"
+            + "  vec3 dv = abs(textureLod(uFace, st, 5.0).rgb - fl / 9.0);\n"
+            + "  float trust = 1.0 - smoothstep(uTrust.x, uTrust.y, max(dv.r, max(dv.g, dv.b)));\n"
             + "  vec4 tx = texture(uFace, st);\n"   // alpha = how far the restoration is trusted here (FaceMath.trustAlpha)
             + "  vec3 col = tx.rgb;\n"
-            + "  if (uMode > 0.5) { outColor = vec4(col, mask * uAmt * tx.a); return; }\n"
-            + "  vec3 d = (col - textureLod(uFace, st, uLod).rgb) * (mask * uAmt * tx.a);\n"
+            + "  if (uMode > 0.5) { outColor = vec4(col, mask * uAmt * tx.a * trust); return; }\n"
+            + "  vec3 d = (col - textureLod(uFace, st, uLod).rgb) * (mask * uAmt * tx.a * trust);\n"
             + "  outColor = vec4(uSign > 0.0 ? max(d, 0.0) : max(-d, 0.0), 0.0);\n"
             + "}\n";
 
@@ -1173,11 +1182,16 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 GLES20.glUniform1i(GLES20.glGetUniformLocation(progFace, "uFace"), 0);
                 GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uSurf"), surfW, surfH);
                 GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uLod"), 3f);
+                GLES20.glUniform1i(GLES20.glGetUniformLocation(progFace, "uFrame"), 1);
+                GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uTrust"), FaceMath.TRUST_LO, FaceMath.TRUST_HI);
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTex);
             }
             GLES20.glScissor(bx, by, bw, bh);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, faceTex[slot]);
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uCap"), f.capW, f.capH);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uTap"), FaceMath.tapSpacing(f.pose));
             GLES20.glUniform4f(GLES20.glGetUniformLocation(progFace, "uM"), f.pose[0], f.pose[1], f.pose[2], f.pose[3]);
             GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uRad"), rad[0], rad[1]);
             final float[] strength = FaceMath.passStrengths(faceAmt, rep, FaceMath.faceWeight((shownClock - f.tRefresh) / 1e6f, f.motion, f.unseenMs, f.match));
