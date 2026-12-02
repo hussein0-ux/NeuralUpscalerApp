@@ -331,12 +331,35 @@ def install_teacher_deps():
     say("teacher dependencies installed")
 
 
+def probe(path):
+    """(duration in seconds, frames per second) of the first video stream."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate:format=duration",
+                        "-of", "json", path], capture_output=True, text=True, check=True)
+    j = json.loads(r.stdout)
+    n, d = j["streams"][0]["r_frame_rate"].split("/")
+    return float(j["format"]["duration"]), float(n) / float(d)
+
+
+def plan_starts(starts, duration, clip_seconds, max_clips=6):
+    """Clip start times that really fit in the video. ffmpeg exits happily and writes nothing when -ss is past the end, so asked-for
+    starts that do not fit are dropped; if fewer than two remain the clips are spread evenly over the whole video instead."""
+    fit = [s for s in starts if s + clip_seconds <= duration - 0.5]
+    if len(fit) >= 2:
+        return fit
+    n = min(max_clips, int(duration // (clip_seconds + 1.0)))
+    if n < 2:
+        return []
+    gap = (duration - clip_seconds - 1.0) / (n - 1)
+    return [round(1.0 + i * gap, 2) for i in range(n)]
+
+
 def extract_clips(episode, work, starts, frames):
     for k, s in enumerate(starts):
-        if glob.glob(f"{work}/lr/clip{k}_*.png"):
-            continue
-        subprocess.check_call(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(s), "-i", episode, "-frames:v", str(frames),
-                               "-start_number", "0", f"{work}/lr/clip{k}_%04d.png"])
+        if not glob.glob(f"{work}/lr/clip{k}_*.png"):
+            subprocess.check_call(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(s), "-i", episode, "-frames:v", str(frames),
+                                   "-start_number", "0", f"{work}/lr/clip{k}_%04d.png"])
+        if not glob.glob(f"{work}/lr/clip{k}_*.png"):
+            sys.exit(f"ffmpeg wrote no frames for the clip starting at {s} s. Is the file readable and long enough?")
     return sorted(glob.glob(f"{work}/lr/*.png"))
 
 
@@ -424,7 +447,15 @@ def main():
         sys.exit("No GPU found. The real teacher and the training need one (Colab: Runtime > Change runtime type > T4). "
                  "For a no-GPU smoke test add --teacher fake --iters 40 --feat 8 --convs 3.")
 
-    starts = [float(s) for s in args.starts.split(",")]
+    duration, fps = probe(args.episode)
+    clip_seconds = args.clip_frames / fps
+    asked = [float(s) for s in args.starts.split(",")]
+    starts = plan_starts(asked, duration, clip_seconds)
+    if not starts:
+        sys.exit(f"The video is {duration:.0f} s long, too short for two clips of {args.clip_frames} frames ({clip_seconds:.1f} s each). "
+                 "Use a longer file or a smaller --clip-frames.")
+    if starts != asked:
+        say(f"video is {duration:.0f} s long; the asked-for starts {asked} do not fit, using {starts}")
     lr_files = extract_clips(args.episode, work, starts, args.clip_frames)
     W, H = Image.open(lr_files[0]).size
     say(f"{len(lr_files)} frames of {W}x{H}")
