@@ -197,6 +197,16 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private int pendingDepthW, pendingDepthH;
     private volatile boolean depthClear;
 
+    // Depth capture: a model-sized copy of each presented frame feeds the motion gate and the depth runner.
+    private volatile DepthRunner depthRunner;
+    private DepthRunner gatedRunner; // GL thread: the runner the gate belongs to
+    private ParallaxMath.MotionGate motionGate;
+    private float[] lastThumb;
+    private int progCapture, capFbo, capTex;
+    private final ByteBuffer capBuffer = ByteBuffer.allocateDirect(DepthInput.WIDTH * DepthInput.HEIGHT * 4);
+    // The quad flips v into a framebuffer; undoing it makes glReadPixels return the top row first.
+    private static final String CAPTURE_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D ps0;\nout vec4 outColor;\nvoid main() {\n  outColor = textureLod(ps0, vec2(in_TEXCOORD0.x, 1.0 - in_TEXCOORD0.y), 0.0);\n}";
+
     private int oesTex;
     private int progOes, progCubic, progGsr;
     private int fbo, fboTex, fboW, fboH;
@@ -397,6 +407,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         progFace = 0; faceProgFailed = false; capFbo = 0; capTex = 0; capW = 0; capH = 0; java.util.Arrays.fill(faceTex, 0); java.util.Arrays.fill(faceSlotId, 0); java.util.Arrays.fill(faceSlotVer, 0);
         progLook = 0; progClean = 0; progOesDn = 0; lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0;
         progPar = 0; parFbo = 0; parTex = 0; parW = 0; parH = 0; depthTex = 0; depthW = 0; depthH = 0;
+        progCapture = 0; capFbo = 0; capTex = 0;
         lutA.key = null; lutA.tex = 0; lutA.size = 0; lutB.key = null; lutB.tex = 0; lutB.size = 0; lookActive = false;
         histFbo = 0; histTex = 0; histW = 0; histH = 0; histValid = false; histGap = false;
         frameAvailable.set(false);
@@ -723,6 +734,49 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     /** Forget the depth map (after a cut, or when the effect is switched off); the pass is skipped until a new one arrives. */
     public void clearParallaxDepth() { pendingDepth = null; depthClear = true; }
 
+    /** Starts (or with null stops) feeding frames to depth inference. Any thread. */
+    public void setDepthRunner(DepthRunner runner) { depthRunner = runner; }
+
+    private void captureForDepth(int tex) {
+        final DepthRunner runner = depthRunner;
+        if (runner != gatedRunner) {
+            gatedRunner = runner;
+            motionGate = runner == null ? null : new ParallaxMath.MotionGate();
+            lastThumb = null;
+        }
+        if (runner == null || compare) return;
+        if (progCapture == 0) progCapture = build("#version 300 es\n" + UP_VERT_BODY, CAPTURE_FRAG);
+        if (progCapture == 0) return;
+        if (capFbo == 0) {
+            try {
+                int[] a = makeFbo(DepthInput.WIDTH, DepthInput.HEIGHT);
+                capFbo = a[0]; capTex = a[1];
+            } catch (IllegalStateException e) {
+                Log.e(TAG, "Depth capture target failed: " + e.getMessage());
+                return;
+            }
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, capFbo);
+        GLES20.glViewport(0, 0, DepthInput.WIDTH, DepthInput.HEIGHT);
+        GLES20.glUseProgram(progCapture);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progCapture, "ps0"), 0);
+        drawQuad();
+        capBuffer.clear();
+        GLES20.glReadPixels(0, 0, DepthInput.WIDTH, DepthInput.HEIGHT, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, capBuffer);
+        byte[] rgba = new byte[capBuffer.capacity()];
+        capBuffer.get(rgba);
+        long now = System.nanoTime();
+        float[] thumb = DepthInput.thumbnail(rgba);
+        if (!java.util.Arrays.equals(thumb, lastThumb)) { // a repeated frame is not "no motion"
+            lastThumb = thumb;
+            motionGate.update(thumb, now);
+            if (motionGate.cut()) { runner.onCut(); clearParallaxDepth(); }
+        }
+        runner.submit(rgba, now);
+    }
+
     private void syncDepth() {
         if (depthClear) { depthClear = false; if (depthTex != 0) { GLES20.glDeleteTextures(1, new int[]{depthTex}, 0); depthTex = 0; } }
         final byte[] d = pendingDepth;
@@ -750,8 +804,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     /** Returns the texture to upscale: a parallax-warped copy of [tex], or [tex] itself when the effect is off or has no depth yet. */
     private int parallaxSource(int tex, int w, int h) {
+        captureForDepth(tex);
         syncDepth();
-        final float s = parStrength;
+        final float s = motionGate == null ? parStrength : parStrength * motionGate.strength();
         if (progPar == 0 || compare || s <= 0.001f || depthTex == 0 || w <= 0 || h <= 0) return tex;
         if (parFbo == 0 || parW != w || parH != h) {
             if (parFbo != 0) { GLES20.glDeleteFramebuffers(1, new int[]{parFbo}, 0); GLES20.glDeleteTextures(1, new int[]{parTex}, 0); parFbo = 0; parTex = 0; }
