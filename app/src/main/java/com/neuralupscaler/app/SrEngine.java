@@ -63,6 +63,46 @@ final class SrEngine implements AutoCloseable {
         }
     }
 
+    private static boolean isZip(byte[] b) {
+        return b.length > 4 && b[0] == 'P' && b[1] == 'K' && b[2] == 3 && b[3] == 4;
+    }
+
+    /**
+     * Qualcomm AI Hub downloads are .zip files holding the model plus a metadata file, and for ONNX a separate .data file
+     * with the weights. Unpacks into the app cache (old unpacked models are removed) and returns the .onnx or .tflite inside.
+     */
+    private static java.io.File unpackModelZip(Context ctx, byte[] zip) throws Exception {
+        final java.io.File root = new java.io.File(ctx.getCacheDir(), "model_unpacked");
+        deleteTree(root);
+        if (!root.mkdirs()) throw new IllegalStateException("Could not create " + root);
+        final String rootPath = root.getCanonicalPath() + java.io.File.separator;
+        java.io.File found = null;
+        try (java.util.zip.ZipInputStream zin = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(zip))) {
+            java.util.zip.ZipEntry e;
+            byte[] chunk = new byte[1 << 16];
+            while ((e = zin.getNextEntry()) != null) {
+                if (e.isDirectory()) continue;
+                final java.io.File f = new java.io.File(root, e.getName());
+                if (!f.getCanonicalPath().startsWith(rootPath)) continue; // never write outside the cache folder
+                if (f.getParentFile() != null) f.getParentFile().mkdirs();
+                try (java.io.FileOutputStream os = new java.io.FileOutputStream(f)) {
+                    int n;
+                    while ((n = zin.read(chunk)) > 0) os.write(chunk, 0, n);
+                }
+                final String name = f.getName().toLowerCase(Locale.US);
+                if (found == null && (name.endsWith(".onnx") || name.endsWith(".tflite"))) found = f;
+            }
+        }
+        if (found == null) throw new IllegalArgumentException("No .onnx or .tflite model found inside the .zip");
+        return found;
+    }
+
+    private static void deleteTree(java.io.File f) {
+        final java.io.File[] kids = f.listFiles();
+        if (kids != null) for (java.io.File k : kids) deleteTree(k);
+        f.delete();
+    }
+
     private static Interpreter newInterpreter(ByteBuffer model, int threads) {
         Interpreter.Options o = new Interpreter.Options();
         o.setNumThreads(threads);
@@ -76,11 +116,18 @@ final class SrEngine implements AutoCloseable {
      * [useNpu] asks for the Hexagon NPU (LiteRT for TFLite, ONNX Runtime QNN for ONNX).
      */
     SrEngine(Context ctx, Object modelSource, boolean useNpu) throws Exception {
-        final byte[] modelBytes = readModelBytes(ctx, modelSource);
+        byte[] raw = readModelBytes(ctx, modelSource);
+        String onnxPath = null; // set when the model came out of a .zip: its weights file sits beside it and is found by path
+        if (isZip(raw)) {
+            final java.io.File model = unpackModelZip(ctx, raw);
+            raw = java.nio.file.Files.readAllBytes(model.toPath());
+            if (ModelFormat.isOnnx(raw)) onnxPath = model.getAbsolutePath();
+        }
+        final byte[] modelBytes = raw;
         final int zpShift;
 
-        if (ModelFormat.INSTANCE.isOnnx(modelBytes)) {
-            OrtRunner ort = new OrtRunner(ctx, modelBytes, useNpu);
+        if (ModelFormat.isOnnx(modelBytes)) {
+            OrtRunner ort = new OrtRunner(ctx, modelBytes, useNpu, onnxPath);
             npu = ort;
             itp = null;
             backend = ort.getBackend();
@@ -91,7 +138,7 @@ final class SrEngine implements AutoCloseable {
             // The runner converts float <-> 8-bit itself, so to the GPU passes this is a plain 8-bit model, value = byte / 255.
             inScale = 1f / 255f; inZp = 0; outQScale = 1f / 255f; outQZp = 0;
         } else {
-            if (!ModelFormat.INSTANCE.isTflite(modelBytes))
+            if (!ModelFormat.isTflite(modelBytes))
                 throw new IllegalArgumentException("Not a .tflite or .onnx model");
             ByteBuffer model = ByteBuffer.allocateDirect(modelBytes.length).order(ByteOrder.nativeOrder());
             model.put(modelBytes);
@@ -193,6 +240,7 @@ final class SrEngine implements AutoCloseable {
     /** True when a w x h frame is processed as 2..4 native-resolution tiles instead of one rescaled frame. */
     boolean isTiled(int w, int h) {
         if (!isFullFrame() || w < tileW || h < tileH || (w == tileW && h == tileH)) return false;
+        if (TilePolicy.singleTileEnough(w, h, tileW, tileH, scale)) return false;   // one rescaled frame already gives enough pixels
         int n = tilesAlong(w, tileW) * tilesAlong(h, tileH);
         return n > 1 && n <= 4;
     }
@@ -259,7 +307,7 @@ final class SrEngine implements AutoCloseable {
             return "Model input width must be a multiple of 4.";
         float interval = 1000f / Math.max(1f, fps);
         float est = benchmarkFullFrameMs();
-        float budget = interval * 0.6f;   // leave room for GPU passes and the output upload
+        float budget = interval * 0.8f;   // leave room for GPU passes and the output upload
         if (est > budget)
             return String.format(Locale.US, "Too slow for real time: %.1f ms/frame vs %.0f ms budget at %.0f fps [write %.1f | NPU %.1f | read %.1f | sign-flip %.1f ms]. Staying on GSR.",
                     est, budget, fps, npu.getTWrite(), npu.getTRun(), npu.getTRead(), npu.getTFlip());
@@ -305,10 +353,8 @@ final class SrEngine implements AutoCloseable {
         if (isFullFrame()) return fullFrameVerdict(w, h, dispW, dispH, fps);
         if (!supports(w, h))
             return String.format(Locale.US, "Video %dx%d is smaller than the model input %dx%d.", w, h, tileW, tileH);
-        long outPx = (long) w * scale * (long) h * scale;
-        if (dispW > 0 && dispH > 0 && outPx > 2L * dispW * dispH)
-            return String.format(Locale.US, "Model output (%dx%d) is far larger than the screen needs. Use a 1x-2x model.",
-                    w * scale, h * scale);
+        // A model output larger than the screen is fine: the GPU scales it down, which acts as supersampling.
+        // Only speed decides, below.
         float budget = 1000f / Math.max(1f, fps) * 0.7f;
         float est = tilesFor(w, h) * benchmarkTileMs();
         if (est > budget)
@@ -378,15 +424,8 @@ final class SrEngine implements AutoCloseable {
         return out;
     }
 
-/*    @Override public void close() {
+    @Override public void close() {
         if (npu != null) npu.close();
         if (itp != null) itp.close();
-    }*/
-    @Override public void close() {
-        if (npu != null) {
-            try { npu.close(); } catch (Exception ignored) {}
-        }
-        if (itp != null) itp.close();
     }
-
 }

@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.DisplayMetrics;
 import android.view.GestureDetector;
@@ -45,7 +46,11 @@ import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.text.Cue;
 import androidx.media3.common.text.CueGroup;
+import androidx.media3.common.audio.AudioProcessor;
+import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
 
 import com.google.android.material.bottomsheet.BottomSheetBehavior;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
@@ -65,7 +70,7 @@ import java.util.Locale;
 public class MainActivity extends AppCompatActivity implements UpscaleRenderer.Callback {
 
     private static final String SAMPLE_URL = "https://www.w3schools.com/html/mov_bbb.mp4";
-    private static final int REQ_VIDEO = 1, REQ_SUBS = 2;
+    private static final int REQ_VIDEO = 1, REQ_SUBS = 2, REQ_FOLDER = 3;
     private static final int[] RES_H = {0, 1080, 1440, 2160, 4320};
     private static final String[] RES_NAMES = {"Screen", "1080p", "1440p", "4K", "8K"};
     private static final float[] SPEEDS = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
@@ -86,19 +91,61 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private TextView subtitleText, seekHint, titleText, posText, durText, pipelineInfo, sharpLabel;
     private CircularProgressIndicator spinner;
     private Slider seekSlider, sharpSlider;
-    private MaterialButton playPauseBtn, settingsBtn, speedBtn, aspectBtn, ccBtn, fsBtn, audioBtn, subsBtn;
+    private MaterialButton playPauseBtn, settingsBtn, speedBtn, aspectBtn, ccBtn, fsBtn, audioBtn, subsBtn, compareBtn;
     private MaterialButtonToggleGroup algoGroup;
     private MaterialButton algoGsrBtn;
     private ChipGroup resGroup, speedGroup, lutGroup;
+    private static final String[] VIDEO_EXT = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".ts", ".3gp", ".mpg", ".mpeg", ".wmv", ".flv"};
     private final List<Integer> resIds = new ArrayList<>(), speedIds = new ArrayList<>(), lutIds = new ArrayList<>();
 
     // state
     private boolean interpOn;
     private TextView interpInfoTv;
     private int modeIndex = UpscaleRenderer.MODE_GSR, resIndex = 0, sharpPct = 80, aspectMode = 0, speedIndex = 2;
-    // Look settings. lutUi 0 = no LUT, 1.. = LUT_LABELS[lutUi] (index lutUi - 1 in UpscaleRenderer.LUT_ASSETS). Percentages, all off by default.
+    // Look settings: percentages, all off (or neutral) by default.
+    /**
+     * Look presets: {denoise, temporal denoise, LUT strength, clarity, vibrance, edge AA, dither, detail, grain, deband, deblock,
+     * LUT blend, saturation (50 = unchanged), luminance (50 = unchanged), upscale sharpness}.
+     * Order matches the rows added in setupLookSettings(); the last value is the sharpness slider, not a look row.
+     */
+    private static final String[] PRESET_NAMES = {"Live action", "Animation", "Heavy compression", "Reset"};
+    private static final int[][] PRESET_VALUES = {
+            {25, 50, 100, 20, 10, 40, 0, 0, 20, 40, 30, 0, 50, 50, 50},
+            {0, 0, 100, 0, 10, 40, 30, 30, 0, 50, 0, 0, 50, 50, 50},
+            {45, 60, 100, 10, 0, 40, 30, 0, 30, 60, 70, 0, 50, 50, 50},
+            {0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 50, 50, 80},
+    };
+    private static final int PRESET_LIVE = 0, PRESET_HEAVY = 2;
+    /** Below this many bits per pixel per frame (bitrate / (width * height * fps)) a video counts as heavily compressed. Untested starting point. */
+    private static final float HEAVY_BPP = 0.15f;
+    private boolean autoPreset;
+    private Object autoPresetDone; // the media item the auto preset already ran for
+    private final List<Slider> lookSliders = new ArrayList<>();
     private static final String[] LUT_LABELS = {"Off", "HyperReal Rec709", "Punchy Rec709", "Apple Log (clips highlights)", "Punchy Apple Log (clips highlights)"};
-    private int lutUi = 0, lutPct = 100, clarityPct = 0, vibrancePct = 0, aaPct = 0, ditherPct = 0, detailPct = 0;
+    // LUT lists: index 0 = none. Keys are "asset:name.cube" or "file:/path.cube" (imported into the app's files folder).
+    private final List<String> lutKeys = new ArrayList<>(), lutNames = new ArrayList<>();
+    private final List<Integer> lutIdsB = new ArrayList<>();
+    private ChipGroup lutGroupB;
+    private String lutKeyA, lutKeyB;
+    private boolean lutTetra, splitOn, draggingSplit;
+    private float splitPos = 0.5f;
+    private int deblockPct = 0, blendPct = 0, satPct = 50, lumPct = 50;
+    private int neuralPct = 100;   // 100 = model output only; lower blends the plain upscale back in (not part of the presets)
+    private int invPct = 100;       // face invention: how much of the face is replaced by the restored one
+    private int facePct = 100;      // face restoration strength; 0 = off, not part of the presets
+    private FaceRestorer faces;
+    private volatile boolean faceLoading;
+    private TextView faceInfoTv;
+    private final AudioDelay audioDelay = new AudioDelay();   // sound delay that matches the picture lag of the enhancement steps
+    private int avPct = 40;         // audio delay, 1% = 2 ms, so 40% = 80 ms
+    private int skinPct = 0;       // synthetic skin texture; off by default, not part of the presets
+    // Episodes: the videos of the chosen folder, sorted by name.
+    private final List<Uri> folderUris = new ArrayList<>();
+    private final List<String> folderNames = new ArrayList<>();
+    private int folderIdx = -1;
+    private boolean autoNext;
+    private MaterialButton prevBtn, nextBtn, epsBtn;
+    private int lutPct = 100, clarityPct = 0, vibrancePct = 0, aaPct = 0, ditherPct = 0, detailPct = 0, denoisePct = 0, grainPct = 0, debandPct = 0, temporalPct = 0;
     private boolean fullscreen, scrubbing, syncing, gsrSupported, glInfoShown, sheetShowing, hasMedia;
     private int srcW, srcH;
     private float srcPar = 1f;
@@ -108,6 +155,69 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private String glRenderer = "";
     private String gsrError;
     private BottomSheetDialog sheet;
+
+    private final ActivityResultLauncher<String> lutImportPicker =
+            registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> {
+                if (uri != null) importLut(uri);
+            });
+
+    private final ActivityResultLauncher<String> faceModelPicker =
+            registerForActivityResult(new ActivityResultContracts.GetMultipleContents(), uris -> {
+                if (uris == null || uris.isEmpty()) return;
+                faceLoading = true;
+                setFaceInfo("Copying face models...");
+                new Thread(() -> {
+                    try {
+                        java.io.File dir = new java.io.File(getFilesDir(), "face");
+                        if (!dir.exists() && !dir.mkdirs()) throw new java.io.IOException("Cannot create " + dir);
+                        for (android.net.Uri u : uris) {
+                            java.io.File tmp = new java.io.File(dir, "incoming.tmp");
+                            try (java.io.InputStream in = getContentResolver().openInputStream(u);
+                                 java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                                byte[] buf = new byte[1 << 20];
+                                int n;
+                                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                            }
+                            // YuNet is under a megabyte, GFPGAN is hundreds
+                            java.io.File dst = new java.io.File(dir, tmp.length() < 16L * 1048576 ? "yunet.tflite" : "gfpgan.tflite");
+                            if (dst.exists() && !dst.delete()) throw new java.io.IOException("Cannot replace " + dst.getName());
+                            if (!tmp.renameTo(dst)) throw new java.io.IOException("Cannot store " + dst.getName());
+                        }
+                    } catch (Exception e) {
+                        faceLoading = false;
+                        setFaceInfo("Could not copy the face models: " + e.getMessage());
+                        return;
+                    }
+                    faceLoading = false;
+                    runOnUiThread(() -> { closeFaces(); ensureFaces(); });
+                }).start();
+            });
+
+    private final ActivityResultLauncher<String> benchPicker =
+            registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> {
+                if (uri == null) return;
+                Toast.makeText(this, "Benchmarking on the NPU…", Toast.LENGTH_SHORT).show();
+                new Thread(() -> {
+                    String report;
+                    try {
+                        report = NpuBench.run(this, uri);
+                    } catch (Throwable t) {
+                        report = "Failed: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+                    }
+                    final String text = report;
+                    runOnUiThread(() -> {
+                        android.widget.TextView tv = new android.widget.TextView(this);
+                        tv.setText(text);
+                        tv.setTextIsSelectable(true);
+                        tv.setPadding(48, 32, 48, 0);
+                        new android.app.AlertDialog.Builder(this)
+                                .setTitle("NPU benchmark")
+                                .setView(tv)
+                                .setPositiveButton("OK", null)
+                                .show();
+                    });
+                }).start();
+            });
 
     private final ActivityResultLauncher<String> videoModelPicker =
             registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> {
@@ -270,6 +380,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     @Override
     protected void onDestroy() {
+        closeFaces();
         if (player != null) {
             player.release();
             player = null;
@@ -307,6 +418,11 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         aspectBtn = findViewById(R.id.aspectBtn);
         ccBtn = findViewById(R.id.ccBtn);
         fsBtn = findViewById(R.id.fsBtn);
+        compareBtn = findViewById(R.id.compareBtn);
+        prevBtn = findViewById(R.id.prevBtn);
+        nextBtn = findViewById(R.id.nextBtn);
+        epsBtn = findViewById(R.id.epsBtn);
+        lutGroupB = findViewById(R.id.lutGroupB);
         audioBtn = findViewById(R.id.audioBtn);
         subsBtn = findViewById(R.id.subsBtn);
         algoGroup = findViewById(R.id.algoGroup);
@@ -316,8 +432,21 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         lutGroup = findViewById(R.id.lutGroup);
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void createPlayer() {
-        player = new ExoPlayer.Builder(this).build();
+        final AudioDelay delay = audioDelay;
+        DefaultRenderersFactory renderers = new DefaultRenderersFactory(this) {
+            @Override
+            protected AudioSink buildAudioSink(android.content.Context context, boolean enableFloatOutput,
+                                               boolean enableAudioTrackPlaybackParams) {
+                return new DefaultAudioSink.Builder(context)
+                        .setAudioProcessors(new AudioProcessor[]{delay})
+                        .setEnableFloatOutput(enableFloatOutput)
+                        .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                        .build();
+            }
+        };
+        player = new ExoPlayer.Builder(this, renderers).build();
         player.setAudioAttributes(new AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true);
         player.setHandleAudioBecomingNoisy(true);
@@ -333,7 +462,10 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             public void onPlaybackStateChanged(int state) {
                 spinner.setVisibility(state == Player.STATE_BUFFERING ? View.VISIBLE : View.GONE);
                 updatePlayButton();
-                if (state == Player.STATE_ENDED) showControls();
+                if (state == Player.STATE_ENDED) {
+                    if (autoNext && folderIdx >= 0 && folderIdx + 1 < folderUris.size()) openEpisode(folderIdx + 1);
+                    else showControls();
+                }
             }
 
             @Override
@@ -348,6 +480,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 srcPar = vs.pixelWidthHeightRatio > 0 ? vs.pixelWidthHeightRatio : 1f;
                 renderer.setSourceSize(srcW, srcH);
                 applyLayoutMode();
+                maybeAutoPreset();
+                hintFrameRate();
             }
 
             @Override
@@ -371,6 +505,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 boolean on = tracks.isTypeSelected(C.TRACK_TYPE_TEXT);
                 ccBtn.setTextColor(on ? 0xFF4DE1F5 : 0xFFFFFFFF);
                 if (!on) subtitleText.setVisibility(View.GONE);
+                maybeAutoPreset();
+                hintFrameRate();
             }
 
             @Override
@@ -399,6 +535,25 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             scheduleHide();
         });
         ccBtn.setOnClickListener(v -> showTrackDialog(C.TRACK_TYPE_TEXT));
+        prevBtn.setOnClickListener(v -> { if (folderIdx > 0) openEpisode(folderIdx - 1); });
+        nextBtn.setOnClickListener(v -> { if (folderIdx >= 0 && folderIdx + 1 < folderUris.size()) openEpisode(folderIdx + 1); });
+        epsBtn.setOnClickListener(v -> showEpisodeList());
+        // Hold to see the video without denoise, cleanup or look (the upscaler stays on); release for the enhanced picture.
+        compareBtn.setOnTouchListener((v, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    handler.removeCallbacks(hideControls);
+                    renderer.setCompare(true);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    renderer.setCompare(false);
+                    scheduleHide();
+                    return true;
+                default:
+                    return true;
+            }
+        });
         fsBtn.setOnClickListener(v -> toggleFullscreen());
         settingsBtn.setOnClickListener(v -> showSettingsSheet());
         settingsScroll.findViewById(R.id.neuralLabBtn).setOnClickListener(v -> startActivity(new Intent(this, NeuralLabActivity.class)));
@@ -460,7 +615,21 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             }
         });
 
-        playerFrame.setOnTouchListener((v, e) -> gd.onTouchEvent(e));
+        playerFrame.setOnTouchListener((v, e) -> {
+            if (splitOn && playerFrame.getWidth() > 0) {
+                // A/B split: grab the divider within ~48 dp of the line and drag it; everything else behaves as usual.
+                final float frac = Math.max(0f, Math.min(1f, e.getX() / playerFrame.getWidth()));
+                final float grab = 48f * getResources().getDisplayMetrics().density;
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN && Math.abs(e.getX() - splitPos * playerFrame.getWidth()) < grab) draggingSplit = true;
+                if (draggingSplit) {
+                    splitPos = frac;
+                    renderer.setSplit(splitPos);
+                    if (e.getActionMasked() == MotionEvent.ACTION_UP || e.getActionMasked() == MotionEvent.ACTION_CANCEL) draggingSplit = false;
+                    return true;
+                }
+            }
+            return gd.onTouchEvent(e);
+        });
     }
 
     private void setupSettingsPanel() {
@@ -479,12 +648,27 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         
         ViewGroup settingsContent = (ViewGroup) algoGroup.getParent();
         MaterialButton tfliteBtn = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
-        tfliteBtn.setText("Load custom model for video (.tflite / .onnx)");
+        tfliteBtn.setText("Load custom model for video (.tflite / .onnx / AI Hub .zip)");
         tfliteBtn.setOnClickListener(v -> videoModelPicker.launch("*/*"));
         int index = settingsContent.indexOfChild(algoGroup);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, Math.round(8 * getResources().getDisplayMetrics().density), 0, Math.round(16 * getResources().getDisplayMetrics().density));
         settingsContent.addView(tfliteBtn, index + 1, lp);
+
+        MaterialButton benchBtn = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        benchBtn.setText("Benchmark any .tflite on the NPU (speed only)");
+        benchBtn.setOnClickListener(v -> benchPicker.launch("*/*"));
+        settingsContent.addView(benchBtn, index + 2, new LinearLayout.LayoutParams(lp));
+
+        MaterialButton faceBtn = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        faceBtn.setText("Load face models (pick gfpgan_fp16.tflite and yunet_fp16.tflite together)");
+        faceBtn.setOnClickListener(v -> faceModelPicker.launch("*/*"));
+        settingsContent.addView(faceBtn, index + 3, new LinearLayout.LayoutParams(lp));
+        faceInfoTv = new TextView(this);
+        faceInfoTv.setTextSize(12f);
+        faceInfoTv.setAlpha(0.7f);
+        faceInfoTv.setText("Face restoration: models not loaded. It adds detail to faces from a face-restoration network; it redraws features, so identity can drift.");
+        settingsContent.addView(faceInfoTv, index + 4, new LinearLayout.LayoutParams(lp));
 
         MaterialSwitch interpSw = new MaterialSwitch(this);
         interpSw.setText("Frame interpolation (2x frame rate)");
@@ -497,6 +681,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             interpOn = on;
             renderer.setInterpolation(on);
             saveSettings();
+            hintFrameRate();
             if (on) interpInfoTv.postDelayed(new Runnable() {
                 @Override public void run() {
                     if (!interpOn) return;
@@ -560,6 +745,19 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         subsBtn.setOnClickListener(v -> showTrackDialog(C.TRACK_TYPE_TEXT));
         audioBtn.setOnClickListener(v -> showTrackDialog(C.TRACK_TYPE_AUDIO));
         findViewById(R.id.openBtn).setOnClickListener(v -> pick("video/*", REQ_VIDEO));
+        findViewById(R.id.folderBtn).setOnClickListener(v -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+            try { startActivityForResult(i, REQ_FOLDER); }
+            catch (RuntimeException e) { Toast.makeText(this, "No folder picker available", Toast.LENGTH_SHORT).show(); }
+        });
+        LinearLayout extras = findViewById(R.id.playbackExtras);
+        Chip autoChip = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, extras, false);
+        autoChip.setText("Play next episode automatically");
+        autoChip.setCheckable(true);
+        autoChip.setChecked(autoNext);
+        autoChip.setOnCheckedChangeListener((b, on) -> { autoNext = on; saveSettings(); });
+        extras.addView(autoChip);
         findViewById(R.id.urlBtn).setOnClickListener(v -> showUrlDialog());
         setupLookSettings();
         syncSettingsUi();
@@ -567,35 +765,106 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     /** LUT chips and the look sliders. Rows are built here so adding a setting is one line. */
     private void setupLookSettings() {
-        for (String label : LUT_LABELS) {
-            Chip chip = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, lutGroup, false);
-            chip.setText(label);
-            int id = View.generateViewId();
-            chip.setId(id);
-            lutIds.add(id);
-            lutGroup.addView(chip);
-        }
-        lutGroup.check(lutIds.get(lutUi));
-        lutGroup.setOnCheckedStateChangeListener((group, ids) -> {
-            if (ids.isEmpty()) return;
-            lutUi = Math.max(0, lutIds.indexOf(ids.get(0)));
-            applyLook();
-            saveSettings();
+        buildLutChips();
+        LinearLayout tools = findViewById(R.id.lutTools);
+        Chip tetra = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, tools, false);
+        tetra.setText("Tetrahedral interpolation");
+        tetra.setCheckable(true);
+        tetra.setChecked(lutTetra);
+        tetra.setOnCheckedChangeListener((b, on) -> { lutTetra = on; applyLook(); saveSettings(); });
+        tools.addView(tetra);
+        Chip split = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, tools, false);
+        split.setText("A/B split (drag the line)");
+        split.setCheckable(true);
+        split.setChecked(false);
+        split.setOnCheckedChangeListener((b, on) -> {
+            splitOn = on;
+            draggingSplit = false;
+            renderer.setSplit(on ? splitPos : -1f);
         });
+        tools.addView(split);
+        MaterialButton imp = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        imp.setText("Import .cube");
+        imp.setOnClickListener(v -> lutImportPicker.launch("*/*"));
+        tools.addView(imp);
         LinearLayout rows = findViewById(R.id.lookRows);
+        addLookRow(rows, "Denoise (compression noise, all modes)", denoisePct, v -> denoisePct = v);
+        addLookRow(rows, "Temporal denoise (static areas, blends with last frame)", temporalPct, v -> temporalPct = v);
         addLookRow(rows, "LUT strength", lutPct, v -> lutPct = v);
         addLookRow(rows, "Clarity", clarityPct, v -> clarityPct = v);
         addLookRow(rows, "Vibrance", vibrancePct, v -> vibrancePct = v);
         addLookRow(rows, "Edge anti-aliasing (GSR only)", aaPct, v -> aaPct = v);
         addLookRow(rows, "Dither / fence cleanup (GSR only)", ditherPct, v -> ditherPct = v);
         addLookRow(rows, "Small-detail sharpen (GSR only)", detailPct, v -> detailPct = v);
+        addLookRow(rows, "Grain (keeps skin from looking plastic)", grainPct, v -> grainPct = v);
+        addLookRow(rows, "Deband + dither (smooths dark gradient steps)", debandPct, v -> debandPct = v);
+        addLookRow(rows, "Deblock (softens 8x8 compression blocks, all modes)", deblockPct, v -> deblockPct = v);
+        addLookRow(rows, "LUT blend (0 = LUT A, 100 = LUT B)", blendPct, v -> blendPct = v);
+        addLookRow(rows, "Saturation (50 = unchanged)", satPct, v -> satPct = v);
+        addLookRow(rows, "Luminance (50 = unchanged, +-1 stop)", lumPct, v -> lumPct = v);
+        addRow(rows, "Neural strength (100 = model only, lower blends the plain upscale back in to cut the plastic look)", neuralPct, v -> neuralPct = v, false);
+        addRow(rows, "Skin texture (adds fine pore-like detail to smooth skin tones; invented, not recovered)", skinPct, v -> skinPct = v, false);
+        addRow(rows, "Audio delay (1% = 2 ms; 40% = 80 ms). The generated-frame and neural steps hold the picture back by 1 to 2 frames, raise this until lips match the voice", avPct, v -> avPct = v, false);
+        addRow(rows, "Face restoration (0 = off; needs the two face models, uses the NPU, can cost smoothness)", facePct, v -> facePct = v, false);
+        addRow(rows, "Face invention (0 = only add real fine detail, 100 = replace the face, hair edge and jaw with the restored one; can look wrong)", invPct, v -> invPct = v, false);
+        setupPresets();
+    }
+
+    private void setFaceInfo(String text) {
+        runOnUiThread(() -> { if (faceInfoTv != null) faceInfoTv.setText(text); });
+    }
+
+    private void closeFaces() {
+        if (faces != null) {
+            renderer.setFaces(null);
+            faces.close();
+            faces = null;
+        }
+    }
+
+    /** Loads the face models in the background once the slider is above 0 and both files are on the phone. */
+    private void ensureFaces() {
+        if (facePct <= 0 || faces != null || faceLoading) return;
+        final java.io.File dir = new java.io.File(getFilesDir(), "face");
+        final java.io.File gf = new java.io.File(dir, "gfpgan.tflite"), yn = new java.io.File(dir, "yunet.tflite");
+        if (!gf.exists() || !yn.exists()) return;
+        faceLoading = true;
+        setFaceInfo("Face restoration: loading models...");
+        new Thread(() -> {
+            try {
+                final FaceRestorer f = new FaceRestorer(this, gf, yn, this::setFaceInfo);
+                runOnUiThread(() -> {
+                    faceLoading = false;
+                    if (isDestroyed() || faces != null) { f.close(); return; }
+                    faces = f;
+                    renderer.setFaces(f);
+                    pollFaceInfo();
+                });
+            } catch (Throwable t) {
+                faceLoading = false;
+                setFaceInfo("Face restoration unavailable: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            }
+        }).start();
+    }
+
+    private void pollFaceInfo() {
+        if (faces == null || faceInfoTv == null) return;
+        if (faces.hasFailed()) return;   // the worker already reported why
+        faceInfoTv.setText("Face restoration on. " + faces.info());
+        faceInfoTv.postDelayed(this::pollFaceInfo, 700);
     }
 
     private void addLookRow(LinearLayout parent, String label, int initialPct, java.util.function.IntConsumer set) {
+        addRow(parent, label, initialPct, set, true);
+    }
+
+    /** inPresets: false keeps the slider out of the preset table (a preset never moves it). */
+    private void addRow(LinearLayout parent, String label, int initialPct, java.util.function.IntConsumer set, boolean inPresets) {
         View row = getLayoutInflater().inflate(R.layout.row_slider, parent, false);
         ((TextView) row.findViewById(R.id.rowLabel)).setText(label);
         final TextView value = row.findViewById(R.id.rowValue);
         final Slider slider = row.findViewById(R.id.rowSlider);
+        if (inPresets) lookSliders.add(slider);
         slider.setValue(initialPct);
         value.setText(initialPct + "%");
         slider.addOnChangeListener((s, v, fromUser) -> {
@@ -611,9 +880,90 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         parent.addView(row);
     }
 
+    /** One chip per preset. A preset only moves sliders; the sliders' own listeners apply and save the result. */
+    private void setupPresets() {
+        LinearLayout row = findViewById(R.id.presetRow);
+        for (int p = 0; p < PRESET_NAMES.length; p++) {
+            final int preset = p;
+            Chip chip = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, row, false);
+            chip.setText(PRESET_NAMES[p]);
+            chip.setCheckable(false);
+            chip.setOnClickListener(c -> applyPreset(preset));
+            row.addView(chip);
+        }
+        // Optional: pick Live action or Heavy compression by itself when a video starts (see maybeAutoPreset).
+        Chip auto = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, row, false);
+        auto.setText("Auto by quality");
+        auto.setCheckable(true);
+        auto.setChecked(autoPreset);
+        auto.setOnCheckedChangeListener((b, on) -> {
+            autoPreset = on;
+            autoPresetDone = null;
+            saveSettings();
+            if (on) maybeAutoPreset();
+        });
+        row.addView(auto);
+    }
+
+    private void applyPreset(int p) {
+        final int[] v = PRESET_VALUES[p];
+        for (int i = 0; i < lookSliders.size(); i++) lookSliders.get(i).setValue(v[i]);
+        sharpSlider.setValue(v[lookSliders.size()]);
+        lutKeyA = null; lutKeyB = null; // presets never use a colour grade
+        lutGroup.check(lutIds.get(0));
+        lutGroupB.check(lutIdsB.get(0));
+        applyLook();
+        saveSettings();
+    }
+
+    /**
+     * Auto preset: bits per pixel per frame = bitrate / (width * height * fps). Heavily compressed video (low bpp) gets
+     * Heavy compression, anything else Live action. Runs once per video, only when "Auto by quality" is on and the
+     * player knows the bitrate. Animation can't be told apart from this number, so it stays a manual choice.
+     */
+    private void maybeAutoPreset() {
+        if (!autoPreset || player == null) return;
+        final Object item = player.getCurrentMediaItem();
+        final Format f = player.getVideoFormat();
+        if (item == null || item == autoPresetDone || f == null) return;
+        final int bitrate = f.averageBitrate != Format.NO_VALUE ? f.averageBitrate : f.bitrate;
+        final int w = f.width > 0 ? f.width : srcW, h = f.height > 0 ? f.height : srcH;
+        if (bitrate <= 0 || w <= 0 || h <= 0) return; // not known yet; the next track change tries again
+        final float bpp = bitrate / (w * (float) h * (f.frameRate > 0 ? f.frameRate : 30f));
+        autoPresetDone = item;
+        final int p = bpp < HEAVY_BPP ? PRESET_HEAVY : PRESET_LIVE;
+        applyPreset(p);
+        Toast.makeText(this, String.format(java.util.Locale.US, "Auto: %s (%.2f bits/pixel)", PRESET_NAMES[p], bpp), Toast.LENGTH_SHORT).show();
+    }
+
+    /** Tells the display the video's frame rate so it can pick a matching refresh rate (24 fps film judders at 60 Hz). */
+    private void hintFrameRate() {
+        final Format f = player != null ? player.getVideoFormat() : null;
+        if (f == null || f.frameRate <= 0) return;
+        final Surface s = glView.getHolder().getSurface();
+        if (s == null || !s.isValid()) return;
+        try {
+            // Interpolation doubles the presented rate; a seamless-only switch avoids a black flash when the panel changes mode.
+            final float rate = interpOn && f.frameRate < 30f ? f.frameRate * 2f : f.frameRate;
+            s.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        } catch (RuntimeException e) {
+            // the hint is optional
+        }
+    }
+
     private void applyLook() {
-        renderer.setLook(lutUi - 1, lutPct / 100f, clarityPct / 100f, vibrancePct / 100f,
-                aaPct / 100f, ditherPct / 100f, detailPct / 100f);
+        renderer.setLook(lutPct / 100f, clarityPct / 100f, vibrancePct / 100f,
+                aaPct / 100f, ditherPct / 100f, detailPct / 100f, denoisePct / 100f, grainPct / 100f);
+        renderer.setClean(debandPct / 100f, temporalPct / 100f, deblockPct / 100f);
+        renderer.setLut(lutKeyA, lutKeyB, blendPct / 100f, lutTetra);
+        renderer.setGrade(satPct / 50f, (lumPct - 50) / 50f);
+        renderer.setNeuralBlend(1f - neuralPct / 100f);
+        renderer.setSkin(skinPct / 100f);
+        renderer.setFaceAmount(facePct / 100f);
+        audioDelay.setDelayMs(avPct * 2);
+        renderer.setPictureLagMs(avPct * 2);   // the same lag that the sound is delayed by: faces are placed where the picture is
+        renderer.setFaceReplace(invPct / 100f);
+        ensureFaces();
     }
 
     private void syncSettingsUi() {
@@ -648,13 +998,36 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         interpOn = prefs.getBoolean("interp", false);
         aspectMode = Math.max(0, Math.min(2, prefs.getInt("aspect", 0)));
         speedIndex = Math.max(0, Math.min(SPEEDS.length - 1, prefs.getInt("speed", 2)));
-        lutUi = Math.max(0, Math.min(LUT_LABELS.length - 1, prefs.getInt("lut", 0)));
+        lutKeyA = prefs.getString("lutKeyA", null);
+        if (lutKeyA == null) { // older versions saved an index into the bundled list
+            final int old = prefs.getInt("lut", 0);
+            if (old > 0 && old <= UpscaleRenderer.LUT_ASSETS.length) lutKeyA = "asset:" + UpscaleRenderer.LUT_ASSETS[old - 1];
+        }
+        if (lutKeyA != null && lutKeyA.isEmpty()) lutKeyA = null;
+        lutKeyB = prefs.getString("lutKeyB", null);
+        if (lutKeyB != null && lutKeyB.isEmpty()) lutKeyB = null;
+        lutTetra = prefs.getBoolean("lutTetra", false);
+        autoNext = prefs.getBoolean("autoNext", false);
+        deblockPct = prefs.getInt("deblockPct", 0);
+        blendPct = prefs.getInt("blendPct", 0);
+        neuralPct = prefs.getInt("neuralPct", 100);
+        skinPct = prefs.getInt("skinPct", 0);
+        facePct = prefs.getInt("facePct2", 100);
+        avPct = prefs.getInt("avPct", 40);
+        invPct = prefs.getInt("invPct2", 100);
+        satPct = prefs.getInt("satPct", 50);
+        lumPct = prefs.getInt("lumPct", 50);
         lutPct = prefs.getInt("lutPct", 100);
         clarityPct = prefs.getInt("clarityPct", 0);
         vibrancePct = prefs.getInt("vibrancePct", 0);
         aaPct = prefs.getInt("aaPct", 0);
         ditherPct = prefs.getInt("ditherPct", 0);
         detailPct = prefs.getInt("detailPct", 0);
+        denoisePct = prefs.getInt("denoisePct", 0);
+        grainPct = prefs.getInt("grainPct", 0);
+        debandPct = prefs.getInt("debandPct", 0);
+        temporalPct = prefs.getInt("temporalPct", 0);
+        autoPreset = prefs.getBoolean("autoPreset", false);
     }
 
     private void saveSettings() {
@@ -665,13 +1038,30 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .putBoolean("interp", interpOn)
                 .putInt("aspect", aspectMode)
                 .putInt("speed", speedIndex)
-                .putInt("lut", lutUi)
+                .putString("lutKeyA", lutKeyA == null ? "" : lutKeyA)
+                .putString("lutKeyB", lutKeyB == null ? "" : lutKeyB)
+                .putBoolean("lutTetra", lutTetra)
+                .putBoolean("autoNext", autoNext)
+                .putInt("deblockPct", deblockPct)
+                .putInt("blendPct", blendPct)
+                .putInt("neuralPct", neuralPct)
+                .putInt("skinPct", skinPct)
+                .putInt("facePct2", facePct)
+                .putInt("avPct", avPct)
+                .putInt("invPct2", invPct)
+                .putInt("satPct", satPct)
+                .putInt("lumPct", lumPct)
                 .putInt("lutPct", lutPct)
                 .putInt("clarityPct", clarityPct)
                 .putInt("vibrancePct", vibrancePct)
                 .putInt("aaPct", aaPct)
                 .putInt("ditherPct", ditherPct)
                 .putInt("detailPct", detailPct)
+                .putInt("denoisePct", denoisePct)
+                .putInt("grainPct", grainPct)
+                .putInt("debandPct", debandPct)
+                .putInt("temporalPct", temporalPct)
+                .putBoolean("autoPreset", autoPreset)
                 .apply();
     }
 
@@ -686,6 +1076,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     private void resumeLast() {
         String u = prefs.getString("lastUri", null);
+        final String tree = prefs.getString("treeUri", null);
+        if (tree != null) loadFolder(Uri.parse(tree), u == null ? null : Uri.parse(u), false);
         if (u == null) return;
         long pos = prefs.getLong("lastPos", 0);
         openUri(Uri.parse(u), false, pos);
@@ -701,6 +1093,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     private void openUri(Uri uri, boolean play, long startMs) {
         hasMedia = true;
+        folderIdx = folderUris.indexOf(uri); // -1 when this video is not from the chosen folder, so Next / Previous stay off
+        updateEpisodeButtons();
         emptyState.setVisibility(View.GONE);
         titleText.setText(displayName(uri));
         sliderMax = -1;
@@ -709,6 +1103,164 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         player.prepare();
         player.setPlayWhenReady(play);
         showControls();
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // Episodes. The chosen folder's videos, sorted by name (numbers compared as numbers, so "Ep 2" comes before "Ep 10").
+    // ---------------------------------------------------------------------------------------------------
+
+    /**
+     * Lists the videos directly inside [tree] in the background, then updates the buttons. [current] (the video being
+     * opened or resumed, may be null) sets the position in the list; with [chooseStart] a list of the episodes is shown to pick one.
+     */
+    private void loadFolder(Uri tree, Uri current, boolean chooseStart) {
+        new Thread(() -> {
+            final List<String[]> found = new ArrayList<>(); // {documentId, name}
+            try {
+                final Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+                try (Cursor c = getContentResolver().query(children, new String[]{
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null)) {
+                    while (c != null && c.moveToNext()) {
+                        final String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                        if (name == null || DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) continue;
+                        final String low = name.toLowerCase(Locale.US);
+                        boolean video = mime != null && mime.startsWith("video/");
+                        for (String ext : VIDEO_EXT) if (low.endsWith(ext)) video = true;
+                        if (video) found.add(new String[]{id, name});
+                    }
+                }
+            } catch (RuntimeException e) {
+                runOnUiThread(() -> Toast.makeText(this, "Could not read the folder: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                return;
+            }
+            java.util.Collections.sort(found, (x, y) -> NaturalOrder.compare(x[1], y[1]));
+            runOnUiThread(() -> {
+                folderUris.clear();
+                folderNames.clear();
+                for (String[] f : found) {
+                    folderUris.add(DocumentsContract.buildDocumentUriUsingTree(tree, f[0]));
+                    folderNames.add(f[1]);
+                }
+                folderIdx = current == null ? -1 : folderUris.indexOf(current);
+                updateEpisodeButtons();
+                if (chooseStart) {
+                    if (folderUris.isEmpty()) Toast.makeText(this, "No videos found in that folder", Toast.LENGTH_LONG).show();
+                    else showEpisodeList();
+                }
+            });
+        }).start();
+    }
+
+    private void updateEpisodeButtons() {
+        final boolean have = !folderUris.isEmpty();
+        epsBtn.setVisibility(have ? View.VISIBLE : View.GONE);
+        prevBtn.setVisibility(have ? View.VISIBLE : View.GONE);
+        nextBtn.setVisibility(have ? View.VISIBLE : View.GONE);
+        prevBtn.setEnabled(folderIdx > 0);
+        nextBtn.setEnabled(folderIdx >= 0 && folderIdx + 1 < folderUris.size());
+        prevBtn.setAlpha(prevBtn.isEnabled() ? 1f : 0.4f);
+        nextBtn.setAlpha(nextBtn.isEnabled() ? 1f : 0.4f);
+    }
+
+    private void showEpisodeList() {
+        if (folderUris.isEmpty()) return;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Episodes")
+                .setSingleChoiceItems(folderNames.toArray(new String[0]), folderIdx, (d, which) -> { d.dismiss(); openEpisode(which); })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    private void openEpisode(int idx) {
+        if (idx < 0 || idx >= folderUris.size()) return;
+        folderIdx = idx;
+        updateEpisodeButtons();
+        openUri(folderUris.get(idx), true, 0);
+    }
+
+    // ---------------------------------------------------------------------------------------------------
+    // LUT chips and .cube import
+    // ---------------------------------------------------------------------------------------------------
+
+    /** Rebuilds the bundled + imported LUT list and the chips of both LUT groups. */
+    private void buildLutChips() {
+        lutKeys.clear(); lutNames.clear();
+        lutKeys.add(null); lutNames.add("Off");
+        for (int i = 0; i < UpscaleRenderer.LUT_ASSETS.length; i++) {
+            lutKeys.add("asset:" + UpscaleRenderer.LUT_ASSETS[i]);
+            lutNames.add(LUT_LABELS[i + 1]);
+        }
+        final java.io.File[] custom = new java.io.File(getFilesDir(), "luts").listFiles();
+        if (custom != null) {
+            java.util.Arrays.sort(custom, (x, y) -> x.getName().compareToIgnoreCase(y.getName()));
+            for (java.io.File f : custom) {
+                if (!f.getName().toLowerCase(Locale.US).endsWith(".cube")) continue;
+                lutKeys.add("file:" + f.getAbsolutePath());
+                lutNames.add(f.getName().substring(0, f.getName().length() - 5));
+            }
+        }
+        if (lutKeyA != null && !lutKeys.contains(lutKeyA)) lutKeyA = null; // an imported file that is gone
+        if (lutKeyB != null && !lutKeys.contains(lutKeyB)) lutKeyB = null;
+        fillLutGroup(lutGroup, lutIds, true);
+        fillLutGroup(lutGroupB, lutIdsB, false);
+    }
+
+    private void fillLutGroup(ChipGroup group, List<Integer> ids, boolean isA) {
+        group.setOnCheckedStateChangeListener(null);
+        group.removeAllViews();
+        ids.clear();
+        for (String label : lutNames) {
+            Chip chip = (Chip) getLayoutInflater().inflate(R.layout.chip_filter, group, false);
+            chip.setText(label);
+            int id = View.generateViewId();
+            chip.setId(id);
+            ids.add(id);
+            group.addView(chip);
+        }
+        group.check(ids.get(Math.max(0, lutKeys.indexOf(isA ? lutKeyA : lutKeyB))));
+        group.setOnCheckedStateChangeListener((g, checked) -> {
+            if (checked.isEmpty()) return;
+            final String key = lutKeys.get(Math.max(0, ids.indexOf(checked.get(0))));
+            if (isA) lutKeyA = key; else lutKeyB = key;
+            applyLook();
+            saveSettings();
+        });
+    }
+
+    /** Copies a picked .cube into the app's files folder after checking it parses, then selects it as LUT A. */
+    private void importLut(Uri uri) {
+        final String shown = displayName(uri);
+        new Thread(() -> {
+            try {
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                    byte[] buf = new byte[1 << 16];
+                    int n;
+                    while (in != null && (n = in.read(buf)) > 0) {
+                        bos.write(buf, 0, n);
+                        if (bos.size() > 64 * 1024 * 1024) throw new IllegalArgumentException("File is too big for a LUT");
+                    }
+                }
+                final byte[] data = bos.toByteArray();
+                CubeLutKt.parseCube(new String(data, java.nio.charset.StandardCharsets.UTF_8)); // throws with a readable reason
+                String base = shown.replaceAll("(?i)\\.cube$", "").replaceAll("[^A-Za-z0-9 _.-]", "_");
+                if (base.isEmpty()) base = "LUT";
+                final java.io.File dir = new java.io.File(getFilesDir(), "luts");
+                dir.mkdirs();
+                final java.io.File out = new java.io.File(dir, base + ".cube");
+                try (java.io.FileOutputStream os = new java.io.FileOutputStream(out)) { os.write(data); }
+                runOnUiThread(() -> {
+                    lutKeyA = "file:" + out.getAbsolutePath();
+                    buildLutChips();
+                    applyLook();
+                    saveSettings();
+                    Toast.makeText(this, "Imported " + out.getName() + " and selected it as LUT A", Toast.LENGTH_SHORT).show();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "Not a usable .cube file: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }).start();
     }
 
     private void togglePlay() {
@@ -955,6 +1507,10 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         }
         if (req == REQ_VIDEO) openUri(uri, true, 0);
         else if (req == REQ_SUBS) addSubtitle(uri);
+        else if (req == REQ_FOLDER) {
+            prefs.edit().putString("treeUri", uri.toString()).apply();
+            loadFolder(uri, null, true);
+        }
     }
 
     private String displayName(Uri uri) {

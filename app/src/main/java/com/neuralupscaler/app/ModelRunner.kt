@@ -9,6 +9,9 @@ interface ModelRunner : AutoCloseable {
     /** One inference. Input and output are bytes in the model's layout, three channels. */
     fun run(tile: ByteArray): ByteArray
 
+    /** Redeclared so Java callers don't have to catch Exception (AutoCloseable.close() declares it). */
+    override fun close()
+
     /** Last-run stage times in ms: converting/writing the input, running the graph, reading/converting the output. */
     val tWrite: Float
     val tRun: Float
@@ -19,11 +22,11 @@ interface ModelRunner : AutoCloseable {
 /** Which file format a model is in, from its first bytes (a picked file's name is not always known). */
 object ModelFormat {
     /** TFLite flatbuffers carry the identifier "TFL3" at bytes 4..7. */
-    fun isTflite(b: ByteArray): Boolean =
+    @JvmStatic fun isTflite(b: ByteArray): Boolean =
         b.size > 8 && b[4] == 'T'.code.toByte() && b[5] == 'F'.code.toByte() && b[6] == 'L'.code.toByte() && b[7] == '3'.code.toByte()
 
     /** ONNX is a protobuf ModelProto; it starts with field 1 (ir_version) as a varint, tag byte 0x08. */
-    fun isOnnx(b: ByteArray): Boolean = !isTflite(b) && b.size > 16 && b[0] == 0x08.toByte()
+    @JvmStatic fun isOnnx(b: ByteArray): Boolean = !isTflite(b) && b.size > 16 && b[0] == 0x08.toByte()
 }
 
 /** 8-bit <-> float conversions for models with float32 / float16 inputs and outputs (pixel value = byte / 255). */

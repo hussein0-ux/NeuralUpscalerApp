@@ -3,19 +3,119 @@
 // GSR, bicubic and neural upscaling alike. Reads the frame at the same pixel it writes, so FBO orientation does not matter.
 precision highp float;
 uniform highp sampler2D ps0;
-uniform highp sampler3D uLut;
+uniform highp sampler3D uLut;   // LUT A (unit 3)
+uniform highp sampler3D uLutB;  // LUT B (unit 4)
 uniform vec2 uRes;       // output size in pixels
 uniform float uClarity;  // 0 = off
 uniform float uVibrance; // 0 = off
 uniform float uLutAmt;   // 0 = off, 1 = full LUT
-uniform vec2 uLutMap;    // col * x + y maps 0..1 onto the LUT's texel centres
+uniform vec2 uLutMap;    // col * x + y maps 0..1 onto LUT A's texel centres (trilinear lookup)
+uniform vec2 uLutMapB;   // the same for LUT B
+uniform float uLutSizeA; // LUT edge lengths, for the tetrahedral lookup
+uniform float uLutSizeB;
+uniform float uHasB;     // 1 = blend LUT B in
+uniform float uBlend;    // 0 = LUT A only, 1 = LUT B only
+uniform float uTetra;    // 1 = tetrahedral interpolation, 0 = trilinear (the GPU's own filtering)
+uniform float uSat;      // 1 = unchanged
+uniform float uLum;      // stops, 0 = unchanged
+uniform float uSplit;    // A/B: the left part of the screen (x fraction) shows the frame before this pass; < 0 = off
+uniform float uGrain;    // 0 = off
+uniform float uFrame;    // changes every presented frame, so the grain is new each frame
+uniform float uSkin;     // 0 = off. Pore-scale texture added to smooth skin-toned areas
+uniform float uDeband;   // 0 = off. Smooths 8-bit gradient steps, then dithers the result
+uniform float uRange;    // deband search radius in output pixels
 out vec4 outColor;
+
+float hash12(vec2 p)
+{
+	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+	p3 += dot(p3, p3.yzx + 33.33);
+	return fract((p3.x + p3.y) * p3.z);
+}
+
+// Zero-mean noise with standard deviation about 1 and grains about 1.5 pixels across.
+// Bilinear blend of a hash lattice; the blend lowers the deviation to 0.667 of the hash's, so scale it back up.
+float grainNoise(vec2 p, vec2 seed)
+{
+	vec2 q = p / 1.5;
+	vec2 i = floor(q) + seed;
+	vec2 f = fract(q);
+	float v = mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), f.x),
+	              mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), f.x), f.y);
+	return (v - 0.5) * 3.4641 * 1.5; // uniform [0,1] has deviation 0.2887, so 3.4641 makes it 1
+}
+
+// Tetrahedral interpolation: split the cell into six tetrahedra by the order of the fractional r, g, b and interpolate
+// along the edges of the one the colour is in. Neutral greys stay exactly neutral and hue lines do not bend as they can with trilinear.
+// The texture holds the .cube data with red varying fastest, so texel (r, g, b) is texelFetch(t, ivec3(r, g, b)).
+vec3 lutTetra(highp sampler3D t, float n, vec3 c)
+{
+	vec3 p = clamp(c, 0.0, 1.0) * (n - 1.0);
+	vec3 b = min(floor(p), vec3(n - 2.0));
+	vec3 f = p - b;
+	ivec3 i = ivec3(b);
+	vec3 c000 = texelFetch(t, i, 0).rgb;
+	vec3 c111 = texelFetch(t, i + ivec3(1, 1, 1), 0).rgb;
+	if (f.r > f.g)
+	{
+		if (f.g > f.b)
+		{
+			vec3 c100 = texelFetch(t, i + ivec3(1, 0, 0), 0).rgb, c110 = texelFetch(t, i + ivec3(1, 1, 0), 0).rgb;
+			return c000 + f.r * (c100 - c000) + f.g * (c110 - c100) + f.b * (c111 - c110);
+		}
+		if (f.r > f.b)
+		{
+			vec3 c100 = texelFetch(t, i + ivec3(1, 0, 0), 0).rgb, c101 = texelFetch(t, i + ivec3(1, 0, 1), 0).rgb;
+			return c000 + f.r * (c100 - c000) + f.b * (c101 - c100) + f.g * (c111 - c101);
+		}
+		vec3 c001 = texelFetch(t, i + ivec3(0, 0, 1), 0).rgb, c101 = texelFetch(t, i + ivec3(1, 0, 1), 0).rgb;
+		return c000 + f.b * (c001 - c000) + f.r * (c101 - c001) + f.g * (c111 - c101);
+	}
+	if (f.b > f.g)
+	{
+		vec3 c001 = texelFetch(t, i + ivec3(0, 0, 1), 0).rgb, c011 = texelFetch(t, i + ivec3(0, 1, 1), 0).rgb;
+		return c000 + f.b * (c001 - c000) + f.g * (c011 - c001) + f.r * (c111 - c011);
+	}
+	if (f.b > f.r)
+	{
+		vec3 c010 = texelFetch(t, i + ivec3(0, 1, 0), 0).rgb, c011 = texelFetch(t, i + ivec3(0, 1, 1), 0).rgb;
+		return c000 + f.g * (c010 - c000) + f.b * (c011 - c010) + f.r * (c111 - c011);
+	}
+	vec3 c010 = texelFetch(t, i + ivec3(0, 1, 0), 0).rgb, c110 = texelFetch(t, i + ivec3(1, 1, 0), 0).rgb;
+	return c000 + f.g * (c010 - c000) + f.r * (c110 - c010) + f.b * (c111 - c110);
+}
+
+vec3 lutLookup(highp sampler3D t, vec2 map, float n, vec3 c)
+{
+	return uTetra > 0.5 ? lutTetra(t, n, c) : texture(t, c * map.x + map.y).rgb;
+}
 
 void main()
 {
 	vec2 uv = gl_FragCoord.xy / uRes;
 	vec3 c = textureLod(ps0, uv, 0.0).rgb;
+	vec3 c0 = c; // the frame as it arrives, for the A/B split
 	vec3 lw = vec3(0.299, 0.587, 0.114);
+
+	if (uDeband > 0.0)
+	{
+		// Banding is a flat area with a step of one or two levels. Average 6 taps along a random direction (fixed per pixel,
+		// so it does not shimmer); use the average only if every tap is within a few levels of the centre, so real edges stay.
+		float ang = hash12(gl_FragCoord.xy + 17.0) * 6.2831853;
+		vec2 dir = vec2(cos(ang), sin(ang)) / uRes;
+		vec3 sum = c;
+		float spread = 0.0;
+		for (int i = 1; i <= 3; i++)
+		{
+			vec2 o = dir * (uRange * (float(i) / 3.0));
+			vec3 a = textureLod(ps0, uv + o, 0.0).rgb;
+			vec3 b = textureLod(ps0, uv - o, 0.0).rgb;
+			sum += a + b;
+			spread = max(spread, max(dot(abs(a - c), vec3(1.0)), dot(abs(b - c), vec3(1.0))));
+		}
+		float thr = (3.0 + 9.0 * uDeband) / 255.0; // summed over R, G, B
+		c = mix(sum / 7.0, c, smoothstep(thr, 2.0 * thr, spread));
+	}
 
 	if (uVibrance > 0.0)
 	{
@@ -37,7 +137,60 @@ void main()
 
 	if (uLutAmt > 0.0)
 	{
-		c = mix(c, texture(uLut, c * uLutMap.x + uLutMap.y).rgb, uLutAmt);
+		vec3 g = lutLookup(uLut, uLutMap, uLutSizeA, c);
+		if (uHasB > 0.5) g = mix(g, lutLookup(uLutB, uLutMapB, uLutSizeB, c), uBlend);
+		c = mix(c, g, uLutAmt);
+	}
+
+	// Saturation and luminance, independent of the LUT: saturation scales the colour away from its own luma, luminance is a gain in stops.
+	if (uSat != 1.0 || uLum != 0.0)
+	{
+		float l = dot(c, lw);
+		c = clamp((vec3(l) + (c - vec3(l)) * uSat) * exp2(uLum), 0.0, 1.0);
+	}
+
+	// Synthetic skin texture: an upscaled face is smooth where real skin has pores, so add fine luma noise where the pixel is skin-toned
+	// AND locally flat. Hair, edges and everything else get none. This is invented texture, not recovered detail.
+	if (uSkin > 0.0)
+	{
+		float y0 = dot(c0, lw);
+		float cb = 0.5 + dot(c, vec3(-0.168736, -0.331264, 0.5));
+		float cr = 0.5 + dot(c, vec3(0.5, -0.418688, -0.081312));
+		float yc = dot(c, lw);
+		float skin = smoothstep(0.28, 0.31, cb) * (1.0 - smoothstep(0.49, 0.52, cb))
+		           * smoothstep(0.50, 0.53, cr) * (1.0 - smoothstep(0.66, 0.70, cr))
+		           * smoothstep(0.08, 0.20, yc) * (1.0 - smoothstep(0.85, 0.95, yc));
+		vec2 o = 2.0 / uRes;
+		float m = 0.25 * (dot(textureLod(ps0, uv + vec2( o.x, 0.0), 0.0).rgb, lw) + dot(textureLod(ps0, uv + vec2(-o.x, 0.0), 0.0).rgb, lw)
+		                + dot(textureLod(ps0, uv + vec2(0.0,  o.y), 0.0).rgb, lw) + dot(textureLod(ps0, uv + vec2(0.0, -o.y), 0.0).rgb, lw));
+		float flatArea = 1.0 - smoothstep(0.01, 0.05, abs(y0 - m));
+		float n = grainNoise(gl_FragCoord.xy * 0.7, vec2(uFrame * 3.1 + 91.0, uFrame * 5.9 + 17.0));
+		c = clamp(c + vec3(n * uSkin * 0.04 * skin * flatArea), 0.0, 1.0);
+	}
+
+	// Anti-plastic grain: new every frame, strongest in the midtones, same on all channels (luma grain).
+	if (uGrain > 0.0)
+	{
+		float l = dot(c, lw);
+		float n = grainNoise(gl_FragCoord.xy, vec2(uFrame * 13.37, uFrame * 7.77));
+		c = clamp(c + vec3(n * uGrain * 0.03 * (0.3 + 0.7 * 4.0 * l * (1.0 - l))), 0.0, 1.0);
+	}
+
+	// Output dither: the averaged gradient has fractional levels, and an 8-bit screen would round them back into bands.
+	// Triangular noise of +-1 level, independent per channel, new each frame.
+	if (uDeband > 0.0)
+	{
+		vec2 p = gl_FragCoord.xy + vec2(uFrame * 5.13, uFrame * 3.71);
+		vec3 d = vec3(hash12(p), hash12(p + 41.7), hash12(p + 83.3)) + vec3(hash12(p + 127.1), hash12(p + 171.9), hash12(p + 213.5)) - 1.0;
+		c = clamp(c + d / 255.0, 0.0, 1.0);
+	}
+
+	// A/B split: left of the divider shows the untouched frame, with a thin white line at the divider.
+	if (uSplit >= 0.0)
+	{
+		float x = gl_FragCoord.x / uRes.x;
+		if (x < uSplit) c = c0;
+		if (abs(x - uSplit) < 1.5 / uRes.x) c = vec3(1.0);
 	}
 
 	outColor = vec4(c, 1.0);

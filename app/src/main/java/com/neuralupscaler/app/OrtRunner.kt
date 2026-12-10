@@ -12,7 +12,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 
 /**
- * Runs an ONNX model (float32 or float16 input and output, one RGB image in, one RGB image out) with ONNX Runtime.
+ * Runs an ONNX model (float32, float16 or uint8 input and output, one RGB image in, one RGB image out) with ONNX Runtime.
  * It asks for the Qualcomm QNN execution provider (Hexagon NPU) and lets ONNX Runtime run any operator the NPU can't
  * on the CPU. If QNN can't be set up at all, the model runs on the CPU. Input and output stay 8-bit at the interface
  * ([ModelRunner]); the conversion to float happens here.
@@ -20,11 +20,12 @@ import java.nio.FloatBuffer
  * Needs fixed input dimensions (Qualcomm AI Hub exports have them). Throws IllegalArgumentException with a readable
  * reason for anything else.
  */
-class OrtRunner(ctx: Context, modelBytes: ByteArray, useNpu: Boolean) : ModelRunner {
+class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean, private val modelPath: String?) : ModelRunner {
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
     private val session: OrtSession
     private val inputName: String
     private val fp16: Boolean
+    private val u8: Boolean // quantised (QDQ) model with uint8 input and output, scale 1/255, zero point 0 (AI Hub w8a8 exports)
     private val inShape: LongArray
 
     /** Where the model runs, for the settings dialog. */
@@ -40,6 +41,7 @@ class OrtRunner(ctx: Context, modelBytes: ByteArray, useNpu: Boolean) : ModelRun
     private var outElems = 0
     private val inFloats: FloatBuffer
     private val inHalfBytes: ByteBuffer
+    private val inBytes: ByteBuffer
     private val inArray: FloatArray
     private var outArray = FloatArray(0)
     private var lastOutShape = LongArray(0) // from the latest run; declared before init, which runs the model once
@@ -48,6 +50,18 @@ class OrtRunner(ctx: Context, modelBytes: ByteArray, useNpu: Boolean) : ModelRun
     @Volatile override var tRun = 0f
     @Volatile override var tRead = 0f
     @Volatile override var tFlip = 0f
+
+    /** From the file when we have one (AI Hub keeps weights in a .data file beside the .onnx), else from the bytes. */
+    private fun openSession(opts: OrtSession.SessionOptions): OrtSession {
+        try {
+            return if (modelPath != null) env.createSession(modelPath, opts) else env.createSession(modelBytes, opts)
+        } catch (e: ai.onnxruntime.OrtException) {
+            val m = e.message ?: ""
+            if (modelPath == null && m.contains("external", ignoreCase = true))
+                throw IllegalArgumentException("This ONNX file keeps its weights in a separate .data file. Pick the .zip you downloaded from AI Hub instead.")
+            throw e
+        }
+    }
 
     init {
         var used = "CPU (ONNX Runtime)"
@@ -62,16 +76,16 @@ class OrtRunner(ctx: Context, modelBytes: ByteArray, useNpu: Boolean) : ModelRun
                     "htp_performance_mode" to "high_performance",
                     "enable_htp_fp16_precision" to "1",
                 ))
-                opened = env.createSession(modelBytes, opts)
+                opened = openSession(opts)
                 used = "NPU (ONNX Runtime/QNN, CPU for unsupported ops)"
             } catch (t: Throwable) {
                 used = "CPU (ONNX Runtime; QNN failed: ${t.javaClass.simpleName})"
             }
         }
-        session = opened ?: env.createSession(modelBytes, OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) })
+        session = opened ?: openSession(OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) })
         backend = used
 
-        require(session.numInputs == 1L && session.numOutputs == 1L) {
+        require(session.numInputs.toInt() == 1 && session.numOutputs.toInt() == 1) {
             "The ONNX model must have exactly one input and one output, got ${session.numInputs} and ${session.numOutputs}"
         }
         inputName = session.inputNames.first()
@@ -79,12 +93,13 @@ class OrtRunner(ctx: Context, modelBytes: ByteArray, useNpu: Boolean) : ModelRun
             ?: throw IllegalArgumentException("The ONNX input is not a tensor")
         val outInfo = session.outputInfo.values.first().info as? TensorInfo
             ?: throw IllegalArgumentException("The ONNX output is not a tensor")
+        u8 = inInfo.type == OnnxJavaType.UINT8 && outInfo.type == OnnxJavaType.UINT8
         fp16 = when {
+            u8 -> false
             inInfo.type == OnnxJavaType.FLOAT && outInfo.type == OnnxJavaType.FLOAT -> false
             inInfo.type == OnnxJavaType.FLOAT16 && outInfo.type == OnnxJavaType.FLOAT16 -> true
             else -> throw IllegalArgumentException(
-                "ONNX models need float32 or float16 input and output, got ${inInfo.type} -> ${outInfo.type}. " +
-                    "Quantised-input ONNX files don't carry their scale in a form this app can read; use the .tflite export instead.")
+                "ONNX models need float32, float16 or uint8 input and output, got ${inInfo.type} -> ${outInfo.type}.")
         }
         inShape = inInfo.shape
         require(inShape.size == 4 && inShape.all { it > 0 }) {
@@ -101,6 +116,7 @@ class OrtRunner(ctx: Context, modelBytes: ByteArray, useNpu: Boolean) : ModelRun
         inArray = FloatArray(inElems)
         inFloats = ByteBuffer.allocateDirect(inElems * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         inHalfBytes = ByteBuffer.allocateDirect(inElems * 2).order(ByteOrder.nativeOrder())
+        inBytes = ByteBuffer.allocateDirect(inElems).order(ByteOrder.nativeOrder())
 
         // The first run also tells us the real output size (the declared one can have free dimensions) and warms the graph up.
         val probe = run(ByteArray(inElems))
@@ -112,20 +128,27 @@ class OrtRunner(ctx: Context, modelBytes: ByteArray, useNpu: Boolean) : ModelRun
         require(oh % tileH == 0 && ow % tileW == 0 && oh / tileH == ow / tileW) { "Unsupported output shape ${lastOutShape.toList()}" }
         scale = oh / tileH
         check(probe.size == ow * oh * 3)
-        description = "ONNX ${if (fp16) "float16" else "float32"} ${if (nchw) "NCHW" else "NHWC"} ${inShape.toList()} -> ${lastOutShape.toList()}"
+        description = "ONNX ${if (u8) "uint8" else if (fp16) "float16" else "float32"} ${if (nchw) "NCHW" else "NHWC"} ${inShape.toList()} -> ${lastOutShape.toList()}"
     }
 
     override fun run(tile: ByteArray): ByteArray {
         val t0 = System.nanoTime()
-        FloatIo.bytesToFloats(tile, inArray)
         val tensor: OnnxTensor
-        if (fp16) {
+        if (u8) {
+            // The model's own scale is 1/255 with zero point 0, which is exactly the 8-bit frame the GPU passes produce.
+            inBytes.clear()
+            inBytes.put(tile, 0, inElems)
+            inBytes.rewind()
+            tensor = OnnxTensor.createTensor(env, inBytes, inShape, OnnxJavaType.UINT8)
+        } else if (fp16) {
+            FloatIo.bytesToFloats(tile, inArray)
             inHalfBytes.clear()
             val s = inHalfBytes.asShortBuffer()
             for (v in inArray) s.put(FloatIo.floatToHalf(v))
             inHalfBytes.rewind()
             tensor = OnnxTensor.createTensor(env, inHalfBytes, inShape, OnnxJavaType.FLOAT16)
         } else {
+            FloatIo.bytesToFloats(tile, inArray)
             inFloats.clear()
             inFloats.put(inArray)
             inFloats.rewind()
@@ -139,6 +162,16 @@ class OrtRunner(ctx: Context, modelBytes: ByteArray, useNpu: Boolean) : ModelRun
                 lastOutShape = (out.info as TensorInfo).shape
                 var n = 1
                 for (d in lastOutShape) n *= d.toInt()
+                if (u8) {
+                    val bytes = ByteArray(n)
+                    val bb = out.byteBuffer
+                    bb.rewind()
+                    bb.get(bytes, 0, n)
+                    tWrite = (t1 - t0) / 1e6f
+                    tRun = (t2 - t1) / 1e6f
+                    tRead = (System.nanoTime() - t2) / 1e6f
+                    return@use bytes
+                }
                 if (n != outElems) { outElems = n; outArray = FloatArray(n) }
                 if (fp16) {
                     val s = out.byteBuffer.order(ByteOrder.nativeOrder()).asShortBuffer()
