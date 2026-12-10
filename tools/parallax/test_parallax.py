@@ -150,6 +150,18 @@ def test_metrics_skip_the_transition_across_a_cut():
     assert abs(P.view_flicker_excess(f, f, flows, skip=cuts)) < 1e-9
 
 
+def test_depth_flicker_only_counts_pixels_where_the_flow_explains_the_picture():
+    """A whip pan: motion blur and large motion make the flow wrong, and the depth map legitimately changes there. Those pixels
+    must not be reported as depth flicker."""
+    f0 = textured(0)
+    f1 = f0.copy(); f1[:, 50:] = 255                            # right half: content the zero flow cannot explain
+    flows = [None, np.zeros((H, W, 2), np.float32)]
+    d0 = np.tile(np.linspace(0, 1, W, dtype=np.float32), (H, 1))
+    d1 = d0.copy(); d1[:, 50:] = d0[:, 50:][:, ::-1]            # depth differs exactly where the picture differs, same value range
+    assert P.depth_flicker([d0, d1], flows) > 0.05
+    assert P.depth_flicker([d0, d1], flows, frames=[f0, f1]) < 0.02
+
+
 def test_end_to_end_runs_with_fake_depth(tmp_path):
     import cv2
     frames = [textured(i % 2) for i in range(6)]

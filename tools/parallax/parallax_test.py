@@ -124,14 +124,23 @@ def find_cuts(frames, min_corr=0.5):
     return cuts
 
 
-def depth_flicker(depths, flows, skip=frozenset()):
+def depth_flicker(depths, flows, skip=frozenset(), frames=None, tol=0.05):
     """Mean |norm(d_t) - norm(d_{t-1}) carried along the video's own motion|. Steady depth on a moving scene scores near 0.
-    skip lists transitions to leave out (cuts)."""
+    skip lists transitions to leave out (cuts). With frames, only pixels where the flow explains the picture count (the carried
+    previous frame is within tol of the current one), so whip pans and motion blur, where flow is wrong and depth really
+    changes, are not reported as flicker."""
     v = []
     for t in range(1, len(depths)):
         if t in skip:
             continue
-        v.append(float(np.abs(norm_depth(depths[t]) - warp(norm_depth(depths[t - 1]), flows[t])).mean()))
+        diff = np.abs(norm_depth(depths[t]) - warp(norm_depth(depths[t - 1]), flows[t]))
+        if frames is not None:
+            carried = warp(frames[t - 1].astype(np.float32), flows[t])
+            ok = np.abs(frames[t].astype(np.float32) - carried).mean(2) < tol * 255.0
+            if ok.mean() < 0.02:
+                continue
+            diff = diff[ok]
+        v.append(float(diff.mean()))
     return float(np.mean(v)) if v else 0.0
 
 
@@ -214,7 +223,7 @@ def analyse(frames, depth_fn, out_dir, eye=1.0, max_shift_px=12, screen_depth=0.
             skipped = True; break
         if b:
             fr.append(face_relief(d, b))
-    res = dict(depth_flicker=depth_flicker(depths, flows, cuts), scale_jitter=scale_jitter(depths, cuts),
+    res = dict(depth_flicker=depth_flicker(depths, flows, cuts, frames), depth_flicker_unmasked=depth_flicker(depths, flows, cuts), scale_jitter=scale_jitter(depths, cuts),
                view_flicker_excess=view_flicker_excess(frames, [v for v, _ in right], flows, cuts), hole_frac=hole,
                face_relief=float(np.nanmean(fr)) if fr and not np.all(np.isnan(fr)) else None, faces_seen=len(fr), cuts=sorted(cuts),
                face_check="skipped: no face cascade file in this OpenCV build" if skipped else "ok", frames=len(frames),
