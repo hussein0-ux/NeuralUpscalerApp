@@ -34,6 +34,7 @@ class DepthRunner(context: Context, private val onDepth: (ByteArray, Int, Int) -
     @Volatile var status = "Depth: loading"
         private set
     @Volatile private var ready = false
+    @Volatile private var closed = false
 
     init {
         executor.execute { open() }
@@ -43,8 +44,9 @@ class DepthRunner(context: Context, private val onDepth: (ByteArray, Int, Int) -
     fun wantsFrame(nowNs: Long): Boolean = ready && !busy.get() && nowNs - lastAcceptedNs >= INTERVAL_NS
 
     /** [rgba] is 392x224, top row first, and must not be changed by the caller afterwards. */
+    @Synchronized
     fun submit(rgba: ByteArray, nowNs: Long) {
-        if (!wantsFrame(nowNs) || !busy.compareAndSet(false, true)) return
+        if (closed || !wantsFrame(nowNs) || !busy.compareAndSet(false, true)) return
         lastAcceptedNs = nowNs
         val frameGeneration = generation.get()
         executor.execute {
@@ -64,7 +66,10 @@ class DepthRunner(context: Context, private val onDepth: (ByteArray, Int, Int) -
         generation.incrementAndGet()
     }
 
+    @Synchronized
     fun close() {
+        if (closed) return
+        closed = true
         ready = false
         executor.execute { session?.close() }
         executor.shutdown()
