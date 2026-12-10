@@ -19,6 +19,13 @@ jobs:
           gradle-version: '8.7'
       - name: Fetch Qualcomm NPU libs
         run: bash scripts/fetch_qnn_libs.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fix depth model to a static input size
+        run: |
+          pip install onnx==1.17.0 onnxruntime==1.20.1 onnxslim==0.1.48 numpy==1.26.4
+          python tools/parallax/fix_depth_model.py app/src/main/assets/models/Depth-Anything-V2.onnx
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon
       - name: Rename APK
