@@ -40,6 +40,16 @@ public class DepthInputTest {
         assertEquals((1f - 0.485f) / 0.229f, out[PIXELS - 1], 1e-6f);
     }
 
+    @Test public void thumbnailIsLuminanceInPictureOrder() {
+        byte[] in = rgba();
+        for (int y = 0; y < DepthInput.HEIGHT / 2; y++)
+            for (int x = 0; x < DepthInput.WIDTH; x++) paint(in, x, y, 255, 255, 255, 255);
+        float[] thumb = DepthInput.thumbnail(in);
+        assertEquals(ParallaxMath.THUMB_W * ParallaxMath.THUMB_H, thumb.length);
+        assertEquals(1f, thumb[0], 1e-4f);
+        assertEquals(0f, thumb[thumb.length - 1], 1e-4f);
+    }
+
     @Test(expected = IllegalArgumentException.class) public void rejectsAWrongInputSize() {
         DepthInput.fromRgba(new byte[16], new float[DepthInput.LENGTH]);
     }

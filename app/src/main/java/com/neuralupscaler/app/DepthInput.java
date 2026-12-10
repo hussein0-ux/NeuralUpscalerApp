@@ -17,6 +17,20 @@ public final class DepthInput {
         return values;
     }
 
+    /** The motion gate's luminance thumbnail (0..1): the average of a 4x4 grid of pixels in each cell. */
+    public static float[] thumbnail(byte[] rgba) {
+        int w = ParallaxMath.THUMB_W, h = ParallaxMath.THUMB_H;
+        float[] thumb = new float[w * h];
+        for (int y = 0; y < h * 4; y++) {
+            for (int x = 0; x < w * 4; x++) {
+                int i = ((y * HEIGHT / (h * 4)) * WIDTH + x * WIDTH / (w * 4)) * 4;
+                float luma = 0.299f * (rgba[i] & 0xff) + 0.587f * (rgba[i + 1] & 0xff) + 0.114f * (rgba[i + 2] & 0xff);
+                thumb[(y / 4) * w + x / 4] += luma / (255f * 16f);
+            }
+        }
+        return thumb;
+    }
+
     /** Writes planar (channel-first) RGB. Rows stay in the order given, so pass the picture top row first. Alpha is ignored. */
     public static void fromRgba(byte[] rgba, float[] out) {
         int pixels = WIDTH * HEIGHT;
