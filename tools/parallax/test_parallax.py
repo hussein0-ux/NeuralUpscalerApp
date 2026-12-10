@@ -121,3 +121,10 @@ def test_end_to_end_runs_with_fake_depth(tmp_path):
     for k in ("depth_flicker", "scale_jitter", "view_flicker_excess", "hole_frac", "face_depth_range"):
         assert k in res
     assert os.path.exists(tmp_path / "sheet_000.png") and os.path.exists(tmp_path / "result.json")
+
+
+@pytest.mark.skipif(not os.environ.get("DA2_WEIGHTS"), reason="set DA2_WEIGHTS and DA2_REPO to run against the real checkpoint")
+def test_real_checkpoint_loads_strictly_and_gives_finite_depth_of_frame_size():
+    fn = P.local_depth_fn(os.environ["DA2_WEIGHTS"], os.environ["DA2_REPO"])
+    d = fn(textured())
+    assert d.shape == (H, W) and np.isfinite(d).all() and d.std() > 0

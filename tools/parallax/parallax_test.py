@@ -48,6 +48,17 @@ def da2s_depth(frame):
     return cv2.resize(d, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_CUBIC)
 
 
+def local_depth_fn(weights, repo):
+    """Depth Anything V2 Small from a local state_dict file plus a clone of github.com/DepthAnything/Depth-Anything-V2 (model code only)."""
+    import sys, torch
+    sys.path.insert(0, repo)
+    from depth_anything_v2.dpt import DepthAnythingV2
+    m = DepthAnythingV2(encoder="vits", features=64, out_channels=[48, 96, 192, 384])
+    m.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True), strict=True)
+    m = m.to("cuda" if torch.cuda.is_available() else "cpu").eval()
+    return lambda frame: m.infer_image(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), 518).astype(np.float32)
+
+
 # ------------------------------------------------------------------------------------------------ the view
 def render_view(frame, depth, ex, ey, max_shift_px, screen_depth=0.5, fill=True):
     """View from an eye offset (ex, ey in -1..1 units). depth is 0..1, 1 = near. A point at the screen depth does not move; nearer
@@ -190,7 +201,9 @@ def main():
     ap.add_argument("--video", required=True)
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--count", type=int, default=48)
-    ap.add_argument("--depth", choices=["da2s", "fake"], default="da2s")
+    ap.add_argument("--depth", choices=["da2s", "local", "fake"], default="da2s")
+    ap.add_argument("--weights", help="with --depth local: the depth_anything_v2_vits state_dict file")
+    ap.add_argument("--repo", help="with --depth local: a clone of Depth-Anything-V2")
     ap.add_argument("--eye", type=float, default=1.0, help="head offset in units where 1 = about 3 cm")
     ap.add_argument("--shift", type=int, default=12, help="pixels a full-depth point moves at eye offset 1")
     ap.add_argument("--out", default="parallax_out")
@@ -204,7 +217,8 @@ def main():
         frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
     if len(frames) < 3:
         raise SystemExit(f"read {len(frames)} frames from {a.video} starting at {a.start}; pick an earlier --start")
-    res = analyse(frames, da2s_depth if a.depth == "da2s" else fake_depth, a.out, a.eye, a.shift)
+    fn = {"da2s": lambda: da2s_depth, "fake": lambda: fake_depth, "local": lambda: local_depth_fn(a.weights, a.repo)}[a.depth]()
+    res = analyse(frames, fn, a.out, a.eye, a.shift)
     print(json.dumps(res, indent=1))
     print(f"sheets and result.json are in {a.out}. Look at the sheets first: frame | depth | left view | right view | holes.")
 
