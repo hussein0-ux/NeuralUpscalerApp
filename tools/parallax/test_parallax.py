@@ -105,20 +105,57 @@ def test_view_flicker_excess_is_zero_when_depth_is_steady_and_positive_when_it_s
     assert P.view_flicker_excess(f, shimmer, flows) > 0.005
 
 
-def test_face_depth_range_reports_flat_face_vs_bulging_face():
-    f = textured(); boxes = [(30, 15, 30, 30)]
-    flat = np.full((H, W), 0.6, np.float32)
-    bulge = flat.copy(); bulge[15:45, 30:60] = np.linspace(0.1, 0.9, 30, dtype=np.float32)[None, :]
-    wide = np.zeros((H, W), np.float32); wide[:, :10] = 1.0
-    assert P.face_depth_range(flat + wide, boxes) < 0.05
-    assert P.face_depth_range(bulge + wide, boxes) > 0.3
+def face_scene(face_profile):
+    """A face box (30,15,30,30) standing at depth ~0.8 in front of a 0.2 background; face_profile adds relief across the face."""
+    d = np.full((H, W), 0.2, np.float32)
+    d[15:45, 30:60] = 0.8 + face_profile
+    return d
+
+
+def test_face_relief_is_zero_for_a_flat_face_and_large_for_a_bulging_one():
+    boxes = [(30, 15, 30, 30)]
+    flat = face_scene(0.0)
+    bulge = face_scene(np.linspace(-0.2, 0.2, 30, dtype=np.float32)[None, :])
+    assert P.face_relief(flat, boxes) < 0.05
+    assert P.face_relief(bulge, boxes) > 0.3
+
+
+def test_face_relief_ignores_background_inside_the_box_corners_and_the_scene_range():
+    """The first version divided by the scene range and counted box corners that are background, so a plain flat face scored 0.58."""
+    boxes = [(30, 15, 30, 30)]
+    flat = face_scene(0.0)
+    bulge = face_scene(np.linspace(-0.2, 0.2, 30, dtype=np.float32)[None, :])
+    bulge_far = bulge.copy(); bulge_far[:, :8] = 3.0           # something very near elsewhere changes the scene range
+    assert P.face_relief(bulge, boxes) > 0.3
+    assert abs(P.face_relief(bulge, boxes) - P.face_relief(bulge_far, boxes)) < 0.05
+    corners = flat.copy(); corners[15:20, 30:35] = 0.2; corners[40:45, 55:60] = 0.2     # background in two box corners
+    assert P.face_relief(corners, boxes) < 0.05
+
+
+def test_find_cuts_marks_the_first_frame_of_a_new_shot_only():
+    a, b = textured(0), textured(7)
+    assert P.find_cuts([a] * 4 + [b] * 4) == {4}
+    assert P.find_cuts([a] * 6) == set()
+
+
+def test_metrics_skip_the_transition_across_a_cut():
+    f = [textured(0)] * 4 + [textured(7)] * 4
+    flows = [None] + [np.zeros((H, W, 2), np.float32)] * 7
+    base = np.linspace(0, 1, W, dtype=np.float32)[None, :].repeat(H, 0)
+    depths = [base] * 4 + [base[:, ::-1].copy() * 3] * 4            # different shot, different depth and range
+    assert P.depth_flicker(depths, flows) > 0.02 and P.scale_jitter(depths) > 0.1
+    cuts = P.find_cuts(f)
+    assert P.depth_flicker(depths, flows, skip=cuts) < 1e-6
+    assert P.scale_jitter(depths, skip=cuts) < 1e-6
+    assert abs(P.view_flicker_excess(f, f, flows, skip=cuts)) < 1e-9
 
 
 def test_end_to_end_runs_with_fake_depth(tmp_path):
     import cv2
     frames = [textured(i % 2) for i in range(6)]
     res = P.analyse(frames, depth_fn=P.fake_depth, out_dir=str(tmp_path), eye=1.0, max_shift_px=8)
-    for k in ("depth_flicker", "scale_jitter", "view_flicker_excess", "hole_frac", "face_depth_range"):
+    assert "cuts" in res and "face_relief" in res
+    for k in ("depth_flicker", "scale_jitter", "view_flicker_excess", "hole_frac"):
         assert k in res
     assert os.path.exists(tmp_path / "sheet_000.png") and os.path.exists(tmp_path / "result.json")
 
