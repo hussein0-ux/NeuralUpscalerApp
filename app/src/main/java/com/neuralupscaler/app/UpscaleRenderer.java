@@ -202,7 +202,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private DepthRunner gatedRunner; // GL thread: the runner the gate belongs to
     private ParallaxMath.MotionGate motionGate;
     private float[] lastThumb;
-    private int progCapture, capFbo, capTex;
+    private int progCapture, depthCapFbo, depthCapTex;
     private final ByteBuffer capBuffer = ByteBuffer.allocateDirect(DepthInput.WIDTH * DepthInput.HEIGHT * 4);
     // The quad flips v into a framebuffer; undoing it makes glReadPixels return the top row first.
     private static final String CAPTURE_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D ps0;\nout vec4 outColor;\nvoid main() {\n  outColor = textureLod(ps0, vec2(in_TEXCOORD0.x, 1.0 - in_TEXCOORD0.y), 0.0);\n}";
@@ -407,7 +407,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         progFace = 0; faceProgFailed = false; capFbo = 0; capTex = 0; capW = 0; capH = 0; java.util.Arrays.fill(faceTex, 0); java.util.Arrays.fill(faceSlotId, 0); java.util.Arrays.fill(faceSlotVer, 0);
         progLook = 0; progClean = 0; progOesDn = 0; lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0;
         progPar = 0; parFbo = 0; parTex = 0; parW = 0; parH = 0; depthTex = 0; depthW = 0; depthH = 0;
-        progCapture = 0; capFbo = 0; capTex = 0;
+        progCapture = 0; depthCapFbo = 0; depthCapTex = 0;
         lutA.key = null; lutA.tex = 0; lutA.size = 0; lutB.key = null; lutB.tex = 0; lutB.size = 0; lookActive = false;
         histFbo = 0; histTex = 0; histW = 0; histH = 0; histValid = false; histGap = false;
         frameAvailable.set(false);
@@ -582,10 +582,22 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (interp) { drawInterp(newFrame, pairOk, m); return; }
 
         if (m == MODE_NEURAL) {
-            if (neuralEngine != null && neuralReady && (neuralEngine.isFullFrame() ? (neuralEngine.isTiled(fboW, fboH) ? drawNeuralTiled(newFrame) : drawNeuralFull(newFrame)) : drawNeural())) return;
+            if (neuralEngine != null && neuralReady && (neuralEngine.isFullFrame() ? drawNeuralWhole(newFrame) : drawNeural())) return;
             m = progGsr != 0 ? MODE_GSR : MODE_BICUBIC; // never stall: fall back to GSR
         }
         presentSource(fboTex, fboW, fboH, m);
+    }
+
+    /** Full-frame or tiled neural draw. With parallax on, the result goes to a texture first so it can be warped. */
+    private boolean drawNeuralWhole(boolean newFrame) {
+        final boolean warp = depthRunner != null && !compare;
+        if (warp) { captureSlot = 0; srValid[0] = false; }
+        final boolean drawn;
+        try {
+            drawn = neuralEngine.isTiled(fboW, fboH) ? drawNeuralTiled(newFrame) : drawNeuralFull(newFrame);
+        } finally { captureSlot = -1; }
+        if (drawn && warp && srValid[0]) presentNeuralTex(srTexRing[0], srW, srH);
+        return drawn;
     }
 
     /** Draws a plain RGBA frame texture (top row first) to the screen with the GSR / bicubic / bilinear shaders. */
@@ -617,10 +629,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     /** Draws an already-upscaled neural frame (plain RGBA, top row first) to the screen. */
     private void presentNeuralTex(int tex, int w, int h) {
+        final int src = parallaxSource(tex, w, h);
         beginScreen();
         GLES20.glUseProgram(progCubic);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, src);
         GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "ps0"), 0);
         GLES20.glUniform4f(GLES20.glGetUniformLocation(progCubic, "ViewportInfo"), 1f / w, 1f / h, w, h);
         GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uOutStep"), 1f / surfW, 1f / surfH);
@@ -747,16 +760,16 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (runner == null || compare) return;
         if (progCapture == 0) progCapture = build("#version 300 es\n" + UP_VERT_BODY, CAPTURE_FRAG);
         if (progCapture == 0) return;
-        if (capFbo == 0) {
+        if (depthCapFbo == 0) {
             try {
                 int[] a = makeFbo(DepthInput.WIDTH, DepthInput.HEIGHT);
-                capFbo = a[0]; capTex = a[1];
+                depthCapFbo = a[0]; depthCapTex = a[1];
             } catch (IllegalStateException e) {
                 Log.e(TAG, "Depth capture target failed: " + e.getMessage());
                 return;
             }
         }
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, capFbo);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, depthCapFbo);
         GLES20.glViewport(0, 0, DepthInput.WIDTH, DepthInput.HEIGHT);
         GLES20.glUseProgram(progCapture);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);

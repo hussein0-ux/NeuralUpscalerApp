@@ -79,6 +79,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
+    private ParallaxController parallax;
     private ExoPlayer player;
     private GLSurfaceView glView;
     private UpscaleRenderer renderer;
@@ -333,6 +334,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         renderer = new UpscaleRenderer(this, glView, this);
         glView.setRenderer(renderer);
         glView.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
+        parallax = new ParallaxController(this, renderer, glView, prefs);
         createPlayer();
         setupControls();
         setupSettingsPanel();
@@ -362,6 +364,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     protected void onResume() {
         super.onResume();
         glView.onResume();
+        parallax.resume();
         handler.post(tick);
     }
 
@@ -374,6 +377,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             player.pause();
             player.clearVideoSurface();
         }
+        parallax.pause();
         glView.onPause();
         super.onPause();
     }
@@ -669,6 +673,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         faceInfoTv.setAlpha(0.7f);
         faceInfoTv.setText("Face restoration: models not loaded. It adds detail to faces from a face-restoration network; it redraws features, so identity can drift.");
         settingsContent.addView(faceInfoTv, index + 4, new LinearLayout.LayoutParams(lp));
+        parallax.addTo(settingsContent, index + 5);
 
         MaterialSwitch interpSw = new MaterialSwitch(this);
         interpSw.setText("Frame interpolation (2x frame rate)");

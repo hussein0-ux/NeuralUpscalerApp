@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fix Depth Anything V2 Small to a static 1x3x224x392 input (the NPU needs static shapes), simplify the graph,
+"""Fix Depth Anything V2 Small to a static 1x3x294x518 input (the NPU needs static shapes), simplify the graph,
 and fail unless the result matches the original model.
 
 Usage: python fix_depth_model.py model.onnx [output.onnx]   (without output.onnx the file is replaced)
@@ -12,7 +12,7 @@ import onnx
 import onnxruntime as ort
 import onnxslim
 
-HEIGHT, WIDTH = 224, 392
+HEIGHT, WIDTH = 294, 518
 MAX_ERROR = 1e-3  # largest allowed difference, as a fraction of the original's depth range
 
 
