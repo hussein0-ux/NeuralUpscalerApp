@@ -40,7 +40,7 @@ final class ParallaxController implements SensorEventListener {
         @Override public void run() {
             DepthRunner r = runner;
             if (r == null) return;
-            status.setText(r.getStatus() + "\nWorks with GSR, bicubic and bilinear, not neural models.");
+            status.setText(r.getStatus() + "\nWorks with GSR, bicubic, bilinear and full-frame or tiled neural models.");
             handler.postDelayed(this, 500);
         }
     };

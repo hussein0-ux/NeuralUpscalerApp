@@ -582,10 +582,22 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (interp) { drawInterp(newFrame, pairOk, m); return; }
 
         if (m == MODE_NEURAL) {
-            if (neuralEngine != null && neuralReady && (neuralEngine.isFullFrame() ? (neuralEngine.isTiled(fboW, fboH) ? drawNeuralTiled(newFrame) : drawNeuralFull(newFrame)) : drawNeural())) return;
+            if (neuralEngine != null && neuralReady && (neuralEngine.isFullFrame() ? drawNeuralWhole(newFrame) : drawNeural())) return;
             m = progGsr != 0 ? MODE_GSR : MODE_BICUBIC; // never stall: fall back to GSR
         }
         presentSource(fboTex, fboW, fboH, m);
+    }
+
+    /** Full-frame or tiled neural draw. With parallax on, the result goes to a texture first so it can be warped. */
+    private boolean drawNeuralWhole(boolean newFrame) {
+        final boolean warp = depthRunner != null && !compare;
+        if (warp) { captureSlot = 0; srValid[0] = false; }
+        final boolean drawn;
+        try {
+            drawn = neuralEngine.isTiled(fboW, fboH) ? drawNeuralTiled(newFrame) : drawNeuralFull(newFrame);
+        } finally { captureSlot = -1; }
+        if (drawn && warp && srValid[0]) presentNeuralTex(srTexRing[0], srW, srH);
+        return drawn;
     }
 
     /** Draws a plain RGBA frame texture (top row first) to the screen with the GSR / bicubic / bilinear shaders. */
@@ -617,10 +629,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     /** Draws an already-upscaled neural frame (plain RGBA, top row first) to the screen. */
     private void presentNeuralTex(int tex, int w, int h) {
+        final int src = parallaxSource(tex, w, h);
         beginScreen();
         GLES20.glUseProgram(progCubic);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, src);
         GLES20.glUniform1i(GLES20.glGetUniformLocation(progCubic, "ps0"), 0);
         GLES20.glUniform4f(GLES20.glGetUniformLocation(progCubic, "ViewportInfo"), 1f / w, 1f / h, w, h);
         GLES20.glUniform2f(GLES20.glGetUniformLocation(progCubic, "uOutStep"), 1f / surfW, 1f / surfH);
