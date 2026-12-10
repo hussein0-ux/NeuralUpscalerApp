@@ -190,6 +190,13 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private int lookFbo, lookTex, lookW, lookH, cleanFbo, cleanTex, cleanW, cleanH;
     private boolean lookActive;
 
+    // Parallax ("window") pass: strength, eye offset and the depth map arrive from other threads, the pass itself runs on the GL thread.
+    private int progPar, parFbo, parTex, parW, parH, depthTex, depthW, depthH;
+    private volatile float parStrength, parEyeX, parEyeY, parMaxShift = 0.03f;
+    private volatile byte[] pendingDepth;
+    private int pendingDepthW, pendingDepthH;
+    private volatile boolean depthClear;
+
     private int oesTex;
     private int progOes, progCubic, progGsr;
     private int fbo, fboTex, fboW, fboH;
@@ -389,6 +396,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         progPack = 0; mdlFbo = 0; mdlTex = 0; packFbo = 0; packTex = 0; mdlW = 0; mdlH = 0; rgbTex = 0; rgbTexW = 0; rgbTexH = 0; rgbValid = false; npuPending = 0; baseInFlight = -1; baseShown = -1; baseFbo[0] = 0; baseFbo[1] = 0; baseTex[0] = 0; baseTex[1] = 0; baseW = 0; baseH = 0;
         progFace = 0; faceProgFailed = false; capFbo = 0; capTex = 0; capW = 0; capH = 0; java.util.Arrays.fill(faceTex, 0); java.util.Arrays.fill(faceSlotId, 0); java.util.Arrays.fill(faceSlotVer, 0);
         progLook = 0; progClean = 0; progOesDn = 0; lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0;
+        progPar = 0; parFbo = 0; parTex = 0; parW = 0; parH = 0; depthTex = 0; depthW = 0; depthH = 0;
         lutA.key = null; lutA.tex = 0; lutA.size = 0; lutB.key = null; lutB.tex = 0; lutB.size = 0; lookActive = false;
         histFbo = 0; histTex = 0; histW = 0; histH = 0; histValid = false; histGap = false;
         frameAvailable.set(false);
@@ -410,6 +418,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             progClean = build("#version 300 es\n" + UP_VERT_BODY, readAsset("cleanup.frag"));
         } catch (Exception e) {
             Log.w(TAG, "Look shaders not available: " + e.getMessage());
+        }
+        try {
+            progPar = build("#version 300 es\n" + UP_VERT_BODY, readAsset("parallax.frag"));
+        } catch (Exception e) {
+            Log.w(TAG, "Parallax shader not available: " + e.getMessage());
         }
 
         String gsrError = null;
@@ -568,7 +581,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private void presentSource(int tex, int w, int h, int m) {
         int prog = (m == MODE_GSR && progGsr != 0) ? progGsr : progCubic;
         if (prog == 0) return;
-        final int src = prog == progGsr ? cleanSource(tex, w, h) : tex; // AA / dither / detail feed GSR only
+        final int src = parallaxSource(prog == progGsr ? cleanSource(tex, w, h) : tex, w, h); // AA / dither / detail feed GSR only; parallax warps whatever is read
         beginScreen();
         GLES20.glUseProgram(prog);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
@@ -690,6 +703,82 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progClean, "uDetail"), detailAmt);
         drawQuad();
         return cleanTex;
+    }
+
+    /**
+     * Strength 0..1 (already multiplied by the motion gate), eye offset -1..1 per axis, and the displacement scale in uv units
+     * (see ParallaxMath.displace). Any thread. Strength 0 switches the pass off.
+     */
+    public void setParallax(float strength, float eyeX, float eyeY, float maxShiftUv) {
+        parEyeX = eyeX; parEyeY = eyeY; parMaxShift = maxShiftUv; parStrength = strength;
+    }
+
+    /** A new depth map: [w]*[h] bytes, 0..255 for depth 0..1 (255 = near), top row first. Any thread; the latest one wins. */
+    public void setParallaxDepth(byte[] depth, int w, int h) {
+        pendingDepthW = w; pendingDepthH = h;
+        pendingDepth = depth;          // volatile write last, so the size is visible with it
+        depthClear = false;
+    }
+
+    /** Forget the depth map (after a cut, or when the effect is switched off); the pass is skipped until a new one arrives. */
+    public void clearParallaxDepth() { pendingDepth = null; depthClear = true; }
+
+    private void syncDepth() {
+        if (depthClear) { depthClear = false; if (depthTex != 0) { GLES20.glDeleteTextures(1, new int[]{depthTex}, 0); depthTex = 0; } }
+        final byte[] d = pendingDepth;
+        if (d == null) return;
+        pendingDepth = null;
+        final int w = pendingDepthW, h = pendingDepthH;
+        if (w <= 0 || h <= 0 || d.length < w * h) return;
+        if (depthTex == 0) {
+            int[] id = new int[1];
+            GLES20.glGenTextures(1, id, 0);
+            depthTex = id[0];
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, depthTex);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        }
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.allocateDirect(w * h);
+        bb.put(d, 0, w * h).position(0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, depthTex);
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R8, w, h, 0, GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, bb);
+        depthW = w; depthH = h;
+    }
+
+    /** Returns the texture to upscale: a parallax-warped copy of [tex], or [tex] itself when the effect is off or has no depth yet. */
+    private int parallaxSource(int tex, int w, int h) {
+        syncDepth();
+        final float s = parStrength;
+        if (progPar == 0 || compare || s <= 0.001f || depthTex == 0 || w <= 0 || h <= 0) return tex;
+        if (parFbo == 0 || parW != w || parH != h) {
+            if (parFbo != 0) { GLES20.glDeleteFramebuffers(1, new int[]{parFbo}, 0); GLES20.glDeleteTextures(1, new int[]{parTex}, 0); parFbo = 0; parTex = 0; }
+            try {
+                int[] a = makeFbo(w, h);
+                parFbo = a[0]; parTex = a[1]; parW = w; parH = h;
+            } catch (IllegalStateException e) {
+                Log.e(TAG, "Parallax target failed: " + e.getMessage());
+                parFbo = 0; parTex = 0; parW = 0; parH = 0;
+                return tex;
+            }
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, parFbo);
+        GLES20.glViewport(0, 0, w, h);
+        GLES20.glUseProgram(progPar);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, depthTex);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progPar, "ps0"), 0);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progPar, "ps1"), 1);
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(progPar, "uEye"), parEyeX, parEyeY);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progPar, "uStrength"), s);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progPar, "uMaxShift"), parMaxShift);
+        drawQuad();
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        return parTex;
     }
 
     /** Look target (output-sized) when [look], else the cleanup target (source-sized). False if the framebuffer can't be made. */
