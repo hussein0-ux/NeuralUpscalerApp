@@ -5,7 +5,7 @@ public final class DepthInput {
     private DepthInput() {}
 
     /** Must match tools/parallax/fix_depth_model.py. */
-    public static final int WIDTH = 392, HEIGHT = 224;
+    public static final int WIDTH = 518, HEIGHT = 294;
     public static final int LENGTH = 3 * WIDTH * HEIGHT;
 
     // ImageNet statistics, which Depth Anything was trained with. One table per channel avoids a division per pixel.

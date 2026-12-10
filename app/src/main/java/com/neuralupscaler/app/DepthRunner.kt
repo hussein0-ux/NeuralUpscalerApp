@@ -43,7 +43,7 @@ class DepthRunner(context: Context, private val onDepth: (ByteArray, Int, Int) -
     /** Ask before reading pixels back, so no readback is wasted. */
     fun wantsFrame(nowNs: Long): Boolean = ready && !busy.get() && nowNs - lastAcceptedNs >= INTERVAL_NS
 
-    /** [rgba] is 392x224, top row first, and must not be changed by the caller afterwards. */
+    /** [rgba] is DepthInput.WIDTH x HEIGHT, top row first, and must not be changed by the caller afterwards. */
     @Synchronized
     fun submit(rgba: ByteArray, nowNs: Long) {
         if (closed || !wantsFrame(nowNs) || !busy.compareAndSet(false, true)) return

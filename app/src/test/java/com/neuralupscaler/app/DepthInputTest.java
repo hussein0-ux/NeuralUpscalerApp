@@ -15,8 +15,8 @@ public class DepthInputTest {
     }
 
     @Test public void sizeMatchesTheFixedModel() {
-        assertEquals(392, DepthInput.WIDTH);
-        assertEquals(224, DepthInput.HEIGHT);
+        assertEquals(518, DepthInput.WIDTH);
+        assertEquals(294, DepthInput.HEIGHT);
         assertEquals(3 * PIXELS, DepthInput.LENGTH);
     }
 
