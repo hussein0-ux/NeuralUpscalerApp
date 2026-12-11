@@ -30,8 +30,8 @@ final class ParallaxController implements SensorEventListener {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ParallaxMath.Head head = new ParallaxMath.Head(0.26f, 0.009f, 3f);
 
-    private boolean on, invertY, resumed;
-    private volatile boolean flipDepth;
+    private boolean on, relight, resumed;
+    private int structure, tone;
     private int strength;
     private volatile DepthRunner runner;
     private TextView status;
@@ -52,9 +52,10 @@ final class ParallaxController implements SensorEventListener {
         this.prefs = prefs;
         sensors = (SensorManager) activity.getSystemService(Context.SENSOR_SERVICE);
         on = prefs.getBoolean("parOn", false);
-        invertY = prefs.getBoolean("parInvertY", false);
-        flipDepth = prefs.getBoolean("parFlipDepth", false);
         strength = prefs.getInt("parStrength", 50);
+        relight = prefs.getBoolean("relightOn", false);
+        structure = prefs.getInt("relightStructure", 25);
+        tone = prefs.getInt("relightTone", 25);
     }
 
     void addTo(ViewGroup parent, int index) {
@@ -63,7 +64,7 @@ final class ParallaxController implements SensorEventListener {
         box.addView(toggle("Parallax (tilt to look around)", on, v -> {
             on = v;
             prefs.edit().putBoolean("parOn", v).apply();
-            if (v) start(); else stop();
+            refresh();
         }));
         final TextView label = new TextView(activity);
         label.setText("Parallax strength: " + strength + "%");
@@ -82,21 +83,48 @@ final class ParallaxController implements SensorEventListener {
             @Override public void onStopTrackingTouch(SeekBar s) { }
         });
         box.addView(bar);
-        box.addView(toggle("Invert Vertical Tilt", invertY, v -> {
-            invertY = v;
-            prefs.edit().putBoolean("parInvertY", v).apply();
-            apply();
+        box.addView(toggle("3D relighting", relight, v -> {
+            relight = v;
+            prefs.edit().putBoolean("relightOn", v).apply();
+            refresh();
         }));
-        box.addView(toggle("Flip Depth Y", flipDepth, v -> {
-            flipDepth = v;
-            prefs.edit().putBoolean("parFlipDepth", v).apply();
-            renderer.clearParallaxDepth();
+        slider(box, "Structure Intensity", "relightStructure", structure, p -> structure = p);
+        slider(box, "Tone Intensity", "relightTone", tone, p -> tone = p);
+        box.addView(toggle("Remove interlace combing", prefs.getBoolean("deinterlace", false), v -> {
+            prefs.edit().putBoolean("deinterlace", v).apply();
+            renderer.setDeinterlace(v);
+            view.requestRender();
         }));
+        renderer.setDeinterlace(prefs.getBoolean("deinterlace", false));
         status = new TextView(activity);
         status.setTextSize(12f);
         status.setText("Depth: off");
         box.addView(status);
         parent.addView(box, index);
+    }
+
+    private void slider(LinearLayout box, String name, String key, int value, java.util.function.IntConsumer set) {
+        final TextView label = new TextView(activity);
+        label.setText(name + ": " + value + "%");
+        box.addView(label);
+        SeekBar bar = new SeekBar(activity);
+        bar.setMax(100);
+        bar.setProgress(value);
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                set.accept(p);
+                label.setText(name + ": " + p + "%");
+                prefs.edit().putInt(key, p).apply();
+                apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
+        });
+        box.addView(bar);
+    }
+
+    private void refresh() {
+        if (on || relight) { start(); apply(); } else stop();
     }
 
     private interface Change { void to(boolean value); }
@@ -109,7 +137,7 @@ final class ParallaxController implements SensorEventListener {
         return s;
     }
 
-    void resume() { resumed = true; if (on) start(); }
+    void resume() { resumed = true; if (on || relight) start(); }
 
     void pause() { resumed = false; stop(); }
 
@@ -121,7 +149,7 @@ final class ParallaxController implements SensorEventListener {
         if (sensor != null) sensors.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME);
         runner = new DepthRunner(activity, (depth, w, h) -> {
             if (runner != null) {
-                renderer.setParallaxDepth(flipDepth ? flipRows(depth, w, h) : depth, w, h);
+                renderer.setParallaxDepth(depth, w, h);
                 view.requestRender();
             }
             return kotlin.Unit.INSTANCE;
@@ -145,14 +173,9 @@ final class ParallaxController implements SensorEventListener {
 
     private void apply() {
         if (runner == null) return;
-        renderer.setParallax(strength / 100f, head.x(), invertY ? -head.y() : head.y(), MAX_SHIFT);
+        renderer.setRelight(relight ? structure / 100f : 0f, relight ? tone / 100f : 0f);
+        renderer.setParallax(on ? strength / 100f : 0f, head.x(), head.y(), MAX_SHIFT);
         view.requestRender();
-    }
-
-    private static byte[] flipRows(byte[] in, int w, int h) {
-        byte[] out = new byte[w * h];
-        for (int y = 0; y < h; y++) System.arraycopy(in, y * w, out, (h - 1 - y) * w, w);
-        return out;
     }
 
     @Override public void onSensorChanged(SensorEvent e) {
