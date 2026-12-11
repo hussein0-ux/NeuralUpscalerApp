@@ -194,6 +194,12 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private int progPar, parFbo, parTex, parW, parH, depthTex, depthW, depthH;
     private int refFbo, refTex, refW, refH;
     private float shownK, shownX, shownY;   // the warp applied to the picture, 0 if none
+    private volatile float structure, tone;
+    private int progRelight;
+    private boolean relightFailed;
+    private final int[] lightFbo = new int[3], lightTex = new int[3], lightW = new int[3], lightH = new int[3];
+
+    public void setRelight(float structureAmt, float toneAmt) { structure = structureAmt; tone = toneAmt; }
     private volatile float parStrength, parEyeX, parEyeY, parMaxShift = 0.03f;
     private volatile byte[] pendingDepth;
     private int pendingDepthW, pendingDepthH;
@@ -409,6 +415,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         progFace = 0; faceProgFailed = false; capFbo = 0; capTex = 0; capW = 0; capH = 0; java.util.Arrays.fill(faceTex, 0); java.util.Arrays.fill(faceSlotId, 0); java.util.Arrays.fill(faceSlotVer, 0);
         progLook = 0; progClean = 0; progOesDn = 0; lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0;
         progPar = 0; parFbo = 0; parTex = 0; parW = 0; parH = 0; depthTex = 0; depthW = 0; depthH = 0;
+        progRelight = 0; relightFailed = false; java.util.Arrays.fill(lightFbo, 0); java.util.Arrays.fill(lightTex, 0);
         refFbo = 0; refTex = 0; refW = 0; refH = 0;
         progCapture = 0; depthCapFbo = 0; depthCapTex = 0;
         lutA.key = null; lutA.tex = 0; lutA.size = 0; lutB.key = null; lutB.tex = 0; lutB.size = 0; lookActive = false;
@@ -819,12 +826,72 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     }
 
     /** Returns the texture to upscale: a parallax-warped copy of [tex], or [tex] itself when the effect is off or has no depth yet. */
+    private void lightPass(int pass, int i, int w, int h, int format, int in0, int in1) {
+        if (lightFbo[i] == 0 || lightW[i] != w || lightH[i] != h) {
+            if (lightFbo[i] != 0) { GLES20.glDeleteFramebuffers(1, new int[]{lightFbo[i]}, 0); GLES20.glDeleteTextures(1, new int[]{lightTex[i]}, 0); }
+            int[] id = new int[2];
+            GLES20.glGenFramebuffers(1, id, 0);
+            GLES20.glGenTextures(1, id, 1);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, id[1]);
+            GLES30.glTexStorage2D(GLES20.GL_TEXTURE_2D, 1, format, w, h);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, id[0]);
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, id[1], 0);
+            lightFbo[i] = id[0]; lightTex[i] = id[1]; lightW[i] = w; lightH[i] = h;
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, lightFbo[i]);
+        GLES20.glViewport(0, 0, w, h);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, in1);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, in0);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progRelight, "uPass"), pass);
+        drawQuad();
+    }
+
+    /** Lights [tex] using the refined depth. Returns [tex] unchanged if the shader is unavailable. */
+    private int relight(int tex, int w, int h) {
+        if (progRelight == 0 && !relightFailed) {
+            try { progRelight = build("#version 300 es\n" + UP_VERT_BODY, readAsset("relight.frag")); }
+            catch (Exception e) { Log.w(TAG, "Relight shader not available: " + e.getMessage()); }
+            relightFailed = progRelight == 0;
+        }
+        if (progRelight == 0) return tex;
+        GLES20.glUseProgram(progRelight);
+        int n = 0;
+        final FaceRestorer fr = faces;
+        if (fr != null && faceAmt > 0f) {
+            final float[] m = new float[16];
+            for (FaceTracks.Face f : fr.snapshot(faceClock - (long) (pictureLagMs * 1e6f))) {
+                if (n == 4) break;
+                System.arraycopy(f.pose, 0, m, n++ * 4, 4);
+                GLES20.glUniform2f(GLES20.glGetUniformLocation(progRelight, "uCap"), f.capW, f.capH);
+            }
+            final float[] rad = FaceMath.maskRadii(faceRep);
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(progRelight, "uRad"), rad[0], rad[1]);
+            GLES20.glUniform4fv(GLES20.glGetUniformLocation(progRelight, "uM"), 4, m, 0);
+        }
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progRelight, "uFaces"), n);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progRelight, "ps0"), 0);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progRelight, "ps1"), 1);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progRelight, "uStructure"), structure);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progRelight, "uTone"), tone);
+        lightPass(1, 0, refW, refH, GLES30.GL_RGBA16F, refTex, 0);
+        lightPass(2, 1, 960, 540, GLES30.GL_RGBA16F, lightTex[0], 0);
+        lightPass(4, 2, w, h, GLES30.GL_RGBA8, tex, lightTex[1]);
+        return lightTex[2];
+    }
+
     private int parallaxSource(int tex, int w, int h) {
         shownK = 0f;
         captureForDepth(tex);
         syncDepth();
         final float s = motionGate == null ? parStrength : parStrength * motionGate.strength();
-        if (progPar == 0 || compare || s <= 0.001f || depthTex == 0 || w <= 0 || h <= 0) return tex;
+        final boolean lit = structure > 0f || tone > 0f;
+        if (progPar == 0 || compare || (s <= 0.001f && !lit) || depthTex == 0 || w <= 0 || h <= 0) return tex;
         if (parFbo == 0 || parW != w || parH != h) {
             if (parFbo != 0) { GLES20.glDeleteFramebuffers(1, new int[]{parFbo}, 0); GLES20.glDeleteTextures(1, new int[]{parTex}, 0); parFbo = 0; parTex = 0; }
             try {
@@ -863,7 +930,13 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, refFbo);
         GLES20.glViewport(0, 0, rw, rh);
         drawQuad();
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, refTex);   // unit 1 is still active
+        final int colour = lit ? relight(tex, w, h) : tex;
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        if (s <= 0.001f) return colour;
+        GLES20.glUseProgram(progPar);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, colour);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, refTex);
         GLES20.glUniform1i(GLES20.glGetUniformLocation(progPar, "uPass"), 1);
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, parFbo);
         GLES20.glViewport(0, 0, w, h);
@@ -1241,6 +1314,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             + "uniform highp sampler2D uDepth;\n"
             + "uniform float uK;\n"
             + "uniform vec2 uShift;\n"
+            + "uniform highp sampler2D uLight;\n"
+            + "uniform float uStructure;\n"
+            + "uniform float uTone;\n"
             // Same march as parallax.frag, so the restored face lands where the warped one did.
             + "vec2 warp(vec2 uv) {\n"
             + "  if (uK <= 0.0) return uv;\n"
@@ -1268,7 +1344,10 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             + "  float trust = 1.0 - smoothstep(uTrust.x, uTrust.y, max(dv.r, max(dv.g, dv.b)));\n"
             + "  vec4 tx = texture(uFace, st);\n"   // alpha = how far the restoration is trusted here (FaceMath.trustAlpha)
             + "  vec3 col = tx.rgb;\n"
-            + "  if (uMode > 0.5) { outColor = vec4(col, mask * uAmt * tx.a * trust); return; }\n"
+            + "  vec3 l = textureLod(uLight, p / uCap, 0.0).rgb;\n"
+            + "  vec3 lit = col * (1.0 + uStructure * (0.5 * l.r - 0.7 * l.g));\n"
+            + "  lit += uTone * (max(l.r, 0.0) * vec3(0.20, 0.13, 0.07) + l.b * vec3(0.07, 0.05, 0.04)) * lit * (1.0 - lit) * 3.0;\n"
+            + "  if (uMode > 0.5) { outColor = vec4(clamp(lit, 0.0, 1.0), mask * uAmt * tx.a * trust); return; }\n"
             + "  vec3 d = (col - textureLod(uFace, st, uLod).rgb) * (mask * uAmt * tx.a * trust);\n"
             + "  outColor = vec4(uSign > 0.0 ? max(d, 0.0) : max(-d, 0.0), 0.0);\n"
             + "}\n";
@@ -1380,6 +1459,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uLod"), 3f);
                 GLES20.glUniform1i(GLES20.glGetUniformLocation(progFace, "uFrame"), 1);
                 GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uTrust"), FaceMath.TRUST_LO, FaceMath.TRUST_HI);
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE3);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lightTex[1]);
+                GLES20.glUniform1i(GLES20.glGetUniformLocation(progFace, "uLight"), 3);
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uStructure"), structure);
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uTone"), tone);
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE2);
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, refTex);
                 GLES20.glUniform1i(GLES20.glGetUniformLocation(progFace, "uDepth"), 2);
