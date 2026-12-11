@@ -240,11 +240,14 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     }
     private int progRelight;
     private boolean relightFailed;
-    private final int[] lightFbo = new int[3], lightTex = new int[3], lightW = new int[3], lightH = new int[3];
+    private final int[] lightFbo = new int[5], lightTex = new int[5], lightW = new int[5], lightH = new int[5];
+    private int lightOut, flowSteps;
+    private boolean histOk;
+    private long lightKey;
 
     public void setRelight(float structureAmt, float toneAmt) { structure = structureAmt; tone = toneAmt; }
     private volatile float parStrength, parEyeX, parEyeY, parMaxShift = 0.03f;
-    private volatile byte[] pendingDepth;
+    private volatile float[] pendingDepth;
     private int pendingDepthW, pendingDepthH;
     private volatile boolean depthClear;
 
@@ -459,7 +462,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         progLook = 0; progClean = 0; progOesDn = 0; lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0;
         progPar = 0; parFbo = 0; parTex = 0; parW = 0; parH = 0; depthTex = 0; depthW = 0; depthH = 0;
         progComb = 0; combFbo = 0; combTex = 0;
-        progRelight = 0; relightFailed = false; java.util.Arrays.fill(lightFbo, 0); java.util.Arrays.fill(lightTex, 0);
+        progRelight = 0; relightFailed = false; java.util.Arrays.fill(lightFbo, 0); java.util.Arrays.fill(lightTex, 0); lightOut = 0; histOk = false; flowSteps = 0;
         refFbo = 0; refTex = 0; refW = 0; refH = 0;
         progCapture = 0; depthCapFbo = 0; depthCapTex = 0;
         lutA.key = null; lutA.tex = 0; lutA.size = 0; lutB.key = null; lutB.tex = 0; lutB.size = 0; lookActive = false;
@@ -793,7 +796,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     }
 
     /** A new depth map: [w]*[h] bytes, 0..255 for depth 0..1 (255 = near), top row first. Any thread; the latest one wins. */
-    public void setParallaxDepth(byte[] depth, int w, int h) {
+    public void setParallaxDepth(float[] depth, int w, int h) {
         pendingDepthW = w; pendingDepthH = h;
         pendingDepth = depth;          // volatile write last, so the size is visible with it
         depthClear = false;
@@ -846,8 +849,8 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     }
 
     private void syncDepth() {
-        if (depthClear) { depthClear = false; if (depthTex != 0) { GLES20.glDeleteTextures(1, new int[]{depthTex}, 0); depthTex = 0; } }
-        final byte[] d = pendingDepth;
+        if (depthClear) { depthClear = false; histOk = false; if (depthTex != 0) { GLES20.glDeleteTextures(1, new int[]{depthTex}, 0); depthTex = 0; } }
+        final float[] d = pendingDepth;
         if (d == null) return;
         pendingDepth = null;
         final int w = pendingDepthW, h = pendingDepthH;
@@ -862,29 +865,34 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
         }
-        java.nio.ByteBuffer bb = java.nio.ByteBuffer.allocateDirect(w * h);
+        java.nio.FloatBuffer bb = java.nio.ByteBuffer.allocateDirect(w * h * 4).order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
         bb.put(d, 0, w * h).position(0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, depthTex);
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R8, w, h, 0, GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, bb);
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R16F, w, h, 0, GLES30.GL_RED, GLES30.GL_FLOAT, bb);
         depthW = w; depthH = h;
     }
 
     /** Returns the texture to upscale: a parallax-warped copy of [tex], or [tex] itself when the effect is off or has no depth yet. */
+    private int[] target(int w, int h, int format) {
+        int[] id = new int[2];
+        GLES20.glGenFramebuffers(1, id, 0);
+        GLES20.glGenTextures(1, id, 1);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, id[1]);
+        GLES30.glTexStorage2D(GLES20.GL_TEXTURE_2D, 1, format, w, h);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, id[0]);
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, id[1], 0);
+        return id;
+    }
+
     private void lightPass(int pass, int i, int w, int h, int format, int in0, int in1) {
         if (lightFbo[i] == 0 || lightW[i] != w || lightH[i] != h) {
             if (lightFbo[i] != 0) { GLES20.glDeleteFramebuffers(1, new int[]{lightFbo[i]}, 0); GLES20.glDeleteTextures(1, new int[]{lightTex[i]}, 0); }
-            int[] id = new int[2];
-            GLES20.glGenFramebuffers(1, id, 0);
-            GLES20.glGenTextures(1, id, 1);
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, id[1]);
-            GLES30.glTexStorage2D(GLES20.GL_TEXTURE_2D, 1, format, w, h);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, id[0]);
-            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, id[1], 0);
+            final int[] id = target(w, h, format);
             lightFbo[i] = id[0]; lightTex[i] = id[1]; lightW[i] = w; lightH[i] = h;
         }
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, lightFbo[i]);
@@ -926,7 +934,27 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progRelight, "uTone"), tone);
         lightPass(1, 0, refW, refH, GLES30.GL_RGBA16F, refTex, 0);
         lightPass(2, 1, 960, 540, GLES30.GL_RGBA16F, lightTex[0], 0);
-        lightPass(4, 2, w, h, GLES30.GL_RGBA8, tex, lightTex[1]);
+        // Advance the history only for a new picture, not for a redraw caused by tilting.
+        final long key = faceClock * 31 + tex;
+        if (key != lightKey || !histOk) {
+            lightKey = key;
+            final int next = lightOut == lightTex[3] && histOk ? 4 : 3;
+            final boolean moved = flowSteps > 0 && flowTex != 0;
+            if (moved) flowSteps--;
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE2);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, moved ? flowTex : 0);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE3);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progRelight, "ps2"), 2);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(progRelight, "ps3"), 3);
+            // each presented step (to the midpoint, then to the frame) covers half of the flow
+            GLES20.glUniform2f(GLES20.glGetUniformLocation(progRelight, "uStep"), moved ? 0.5f / flowTexW : 0f, moved ? 0.5f / flowTexH : 0f);
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(progRelight, "uKeep"), !histOk ? 0f : moved ? 0.85f : 0.6f);
+            lightPass(3, next, 960, 540, GLES30.GL_RGBA16F, lightTex[1], histOk ? lightOut : 0);
+            lightOut = lightTex[next];
+            histOk = true;
+        }
+        lightPass(4, 2, w, h, GLES30.GL_RGBA8, tex, lightOut);
         return lightTex[2];
     }
 
@@ -952,7 +980,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (refFbo == 0 || refW != rw || refH != rh) {
             if (refFbo != 0) { GLES20.glDeleteFramebuffers(1, new int[]{refFbo}, 0); GLES20.glDeleteTextures(1, new int[]{refTex}, 0); refFbo = 0; refTex = 0; }
             try {
-                int[] a = makeFbo(rw, rh);
+                int[] a = target(rw, rh, GLES30.GL_RGBA16F);
                 refFbo = a[0]; refTex = a[1]; refW = rw; refH = rh;
             } catch (IllegalStateException e) {
                 Log.e(TAG, "Depth refine target failed: " + e.getMessage());
@@ -1228,6 +1256,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, flowTex);
             r.rgba.position(0);
             GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, fw, fh, GLES20.GL_RGBA, GLES20.GL_FLOAT, r.rgba);
+            flowSteps = 2;
 
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, midFbo);
             GLES20.glViewport(0, 0, w, h);
@@ -1505,7 +1534,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 GLES20.glUniform1i(GLES20.glGetUniformLocation(progFace, "uFrame"), 1);
                 GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uTrust"), FaceMath.TRUST_LO, FaceMath.TRUST_HI);
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE3);
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lightTex[1]);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lightOut);
                 GLES20.glUniform1i(GLES20.glGetUniformLocation(progFace, "uLight"), 3);
                 GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uStructure"), structure);
                 GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uTone"), tone);

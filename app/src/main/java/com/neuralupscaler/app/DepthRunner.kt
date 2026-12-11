@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * cannot take the whole graph, depth stays paused and [status] says why.
  * [onDepth] is called on the depth thread.
  */
-class DepthRunner(context: Context, private val onDepth: (ByteArray, Int, Int) -> Unit) {
+class DepthRunner(context: Context, private val onDepth: (FloatArray, Int, Int) -> Unit) {
     private val appContext = context.applicationContext
     private val executor = Executors.newSingleThreadExecutor { Thread(it, "depth") }
     private val busy = AtomicBoolean(false)
@@ -131,7 +131,7 @@ class DepthRunner(context: Context, private val onDepth: (ByteArray, Int, Int) -
             smoother.reset()
             smoothedGeneration = frameGeneration
         }
-        onDepth(smoother.add(raw), DepthInput.WIDTH, DepthInput.HEIGHT)
+        onDepth(smoother.addFloats(raw), DepthInput.WIDTH, DepthInput.HEIGHT)
     }
 
     private companion object {

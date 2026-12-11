@@ -12,6 +12,9 @@ public final class DepthSmoother {
         this.weight = weight;
     }
 
+    /** As add, without rounding to 8 bits. Returns a copy. */
+    public float[] addFloats(float[] raw) { add(raw); return history.clone(); }
+
     public byte[] add(float[] raw) {
         ParallaxMath.normalise(raw, fresh);
         if (empty) System.arraycopy(fresh, 0, history, 0, fresh.length);
