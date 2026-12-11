@@ -90,6 +90,12 @@ final class ParallaxController implements SensorEventListener {
         }));
         slider(box, "Structure Intensity", "relightStructure", structure, p -> structure = p);
         slider(box, "Tone Intensity", "relightTone", tone, p -> tone = p);
+        box.addView(toggle("Remove interlace combing", prefs.getBoolean("deinterlace", false), v -> {
+            prefs.edit().putBoolean("deinterlace", v).apply();
+            renderer.setDeinterlace(v);
+            view.requestRender();
+        }));
+        renderer.setDeinterlace(prefs.getBoolean("deinterlace", false));
         status = new TextView(activity);
         status.setTextSize(12f);
         status.setText("Depth: off");

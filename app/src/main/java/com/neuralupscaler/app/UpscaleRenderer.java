@@ -195,6 +195,49 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private int refFbo, refTex, refW, refH;
     private float shownK, shownX, shownY;   // the warp applied to the picture, 0 if none
     private volatile float structure, tone;
+    private volatile boolean deinterlace;
+    private int progComb, combFbo, combTex, combW, combH;
+    // A pixel is combed when the rows above and below both differ from it the same way but it matches the rows two away.
+    private static final String COMB_FRAG = "#version 300 es\n"
+            + "precision highp float;\n"
+            + "uniform highp sampler2D s;\n"
+            + "out vec4 o;\n"
+            + "vec3 P(ivec2 p) { return texelFetch(s, clamp(p, ivec2(0), textureSize(s, 0) - 1), 0).rgb; }\n"
+            + "float Y(ivec2 p) { return dot(P(p), vec3(0.299, 0.587, 0.114)); }\n"
+            + "void main() {\n"
+            + "  ivec2 p = ivec2(gl_FragCoord.xy);\n"
+            + "  float comb = 0.0;\n"
+            + "  for (int x = -2; x <= 2; x++) {\n"
+            + "    ivec2 q = p + ivec2(x, 0);\n"
+            + "    float c = Y(q), u = Y(q - ivec2(0, 1)), d = Y(q + ivec2(0, 1));\n"
+            + "    float same = 0.5 * (abs(c - Y(q - ivec2(0, 2))) + abs(c - Y(q + ivec2(0, 2))));\n"
+            + "    if ((c - u) * (c - d) > 0.002 && same < 0.6 * min(abs(c - u), abs(c - d))) comb += 0.2;\n"
+            + "  }\n"
+            + "  vec3 soft = 0.5 * P(p) + 0.25 * (P(p - ivec2(0, 1)) + P(p + ivec2(0, 1)));\n"
+            + "  o = vec4(mix(P(p), soft, smoothstep(0.2, 0.6, comb)), 1.0);\n"
+            + "}\n";
+
+    public void setDeinterlace(boolean on) { deinterlace = on; fboDirty = true; }
+
+    private void removeCombing() {
+        if (progComb == 0) progComb = build("#version 300 es\n" + UP_VERT_BODY, COMB_FRAG);
+        if (progComb == 0) return;
+        if (combFbo == 0 || combW != fboW || combH != fboH) {
+            if (combFbo != 0) { GLES20.glDeleteFramebuffers(1, new int[]{combFbo}, 0); GLES20.glDeleteTextures(1, new int[]{combTex}, 0); }
+            int[] a = makeFbo(fboW, fboH);
+            combFbo = a[0]; combTex = a[1]; combW = fboW; combH = fboH;
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, combFbo);
+        GLES20.glViewport(0, 0, fboW, fboH);
+        GLES20.glUseProgram(progComb);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTex);
+        drawQuad();
+        GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, combFbo);
+        GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, fbo);
+        GLES30.glBlitFramebuffer(0, 0, fboW, fboH, 0, 0, fboW, fboH, GLES30.GL_COLOR_BUFFER_BIT, GLES30.GL_NEAREST);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo);
+    }
     private int progRelight;
     private boolean relightFailed;
     private final int[] lightFbo = new int[3], lightTex = new int[3], lightW = new int[3], lightH = new int[3];
@@ -415,6 +458,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         progFace = 0; faceProgFailed = false; capFbo = 0; capTex = 0; capW = 0; capH = 0; java.util.Arrays.fill(faceTex, 0); java.util.Arrays.fill(faceSlotId, 0); java.util.Arrays.fill(faceSlotVer, 0);
         progLook = 0; progClean = 0; progOesDn = 0; lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0;
         progPar = 0; parFbo = 0; parTex = 0; parW = 0; parH = 0; depthTex = 0; depthW = 0; depthH = 0;
+        progComb = 0; combFbo = 0; combTex = 0;
         progRelight = 0; relightFailed = false; java.util.Arrays.fill(lightFbo, 0); java.util.Arrays.fill(lightTex, 0);
         refFbo = 0; refTex = 0; refW = 0; refH = 0;
         progCapture = 0; depthCapFbo = 0; depthCapTex = 0;
@@ -566,6 +610,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             }
             drawQuad();
+            if (deinterlace && !cmp) removeCombing();
             if (temporal && newFrame) {
                 // keep this frame's output as the next frame's history
                 GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, fbo);
