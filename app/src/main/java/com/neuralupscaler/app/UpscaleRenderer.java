@@ -192,6 +192,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     // Parallax ("window") pass: strength, eye offset and the depth map arrive from other threads, the pass itself runs on the GL thread.
     private int progPar, parFbo, parTex, parW, parH, depthTex, depthW, depthH;
+    private int refFbo, refTex, refW, refH;
     private volatile float parStrength, parEyeX, parEyeY, parMaxShift = 0.03f;
     private volatile byte[] pendingDepth;
     private int pendingDepthW, pendingDepthH;
@@ -407,6 +408,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         progFace = 0; faceProgFailed = false; capFbo = 0; capTex = 0; capW = 0; capH = 0; java.util.Arrays.fill(faceTex, 0); java.util.Arrays.fill(faceSlotId, 0); java.util.Arrays.fill(faceSlotVer, 0);
         progLook = 0; progClean = 0; progOesDn = 0; lookFbo = 0; lookTex = 0; lookW = 0; lookH = 0; cleanFbo = 0; cleanTex = 0; cleanW = 0; cleanH = 0;
         progPar = 0; parFbo = 0; parTex = 0; parW = 0; parH = 0; depthTex = 0; depthW = 0; depthH = 0;
+        refFbo = 0; refTex = 0; refW = 0; refH = 0;
         progCapture = 0; depthCapFbo = 0; depthCapTex = 0;
         lutA.key = null; lutA.tex = 0; lutA.size = 0; lutB.key = null; lutB.tex = 0; lutB.size = 0; lookActive = false;
         histFbo = 0; histTex = 0; histW = 0; histH = 0; histValid = false; histGap = false;
@@ -832,8 +834,18 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 return tex;
             }
         }
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, parFbo);
-        GLES20.glViewport(0, 0, w, h);
+        final int rw = depthW * 2, rh = depthH * 2;
+        if (refFbo == 0 || refW != rw || refH != rh) {
+            if (refFbo != 0) { GLES20.glDeleteFramebuffers(1, new int[]{refFbo}, 0); GLES20.glDeleteTextures(1, new int[]{refTex}, 0); refFbo = 0; refTex = 0; }
+            try {
+                int[] a = makeFbo(rw, rh);
+                refFbo = a[0]; refTex = a[1]; refW = rw; refH = rh;
+            } catch (IllegalStateException e) {
+                Log.e(TAG, "Depth refine target failed: " + e.getMessage());
+                refFbo = 0; refTex = 0;
+                return tex;
+            }
+        }
         GLES20.glUseProgram(progPar);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
@@ -844,6 +856,15 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glUniform2f(GLES20.glGetUniformLocation(progPar, "uEye"), parEyeX, parEyeY);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progPar, "uStrength"), s);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progPar, "uMaxShift"), parMaxShift);
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(progPar, "uDepthSize"), depthW, depthH);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progPar, "uPass"), 0);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, refFbo);
+        GLES20.glViewport(0, 0, rw, rh);
+        drawQuad();
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, refTex);   // unit 1 is still active
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(progPar, "uPass"), 1);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, parFbo);
+        GLES20.glViewport(0, 0, w, h);
         drawQuad();
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         return parTex;

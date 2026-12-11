@@ -30,8 +30,7 @@ final class ParallaxController implements SensorEventListener {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ParallaxMath.Head head = new ParallaxMath.Head(0.26f, 0.009f, 3f);
 
-    private boolean on, invertY, resumed;
-    private volatile boolean flipDepth;
+    private boolean on, resumed;
     private int strength;
     private volatile DepthRunner runner;
     private TextView status;
@@ -52,8 +51,6 @@ final class ParallaxController implements SensorEventListener {
         this.prefs = prefs;
         sensors = (SensorManager) activity.getSystemService(Context.SENSOR_SERVICE);
         on = prefs.getBoolean("parOn", false);
-        invertY = prefs.getBoolean("parInvertY", false);
-        flipDepth = prefs.getBoolean("parFlipDepth", false);
         strength = prefs.getInt("parStrength", 50);
     }
 
@@ -82,16 +79,6 @@ final class ParallaxController implements SensorEventListener {
             @Override public void onStopTrackingTouch(SeekBar s) { }
         });
         box.addView(bar);
-        box.addView(toggle("Invert Vertical Tilt", invertY, v -> {
-            invertY = v;
-            prefs.edit().putBoolean("parInvertY", v).apply();
-            apply();
-        }));
-        box.addView(toggle("Flip Depth Y", flipDepth, v -> {
-            flipDepth = v;
-            prefs.edit().putBoolean("parFlipDepth", v).apply();
-            renderer.clearParallaxDepth();
-        }));
         status = new TextView(activity);
         status.setTextSize(12f);
         status.setText("Depth: off");
@@ -121,7 +108,7 @@ final class ParallaxController implements SensorEventListener {
         if (sensor != null) sensors.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME);
         runner = new DepthRunner(activity, (depth, w, h) -> {
             if (runner != null) {
-                renderer.setParallaxDepth(flipDepth ? flipRows(depth, w, h) : depth, w, h);
+                renderer.setParallaxDepth(depth, w, h);
                 view.requestRender();
             }
             return kotlin.Unit.INSTANCE;
@@ -145,14 +132,8 @@ final class ParallaxController implements SensorEventListener {
 
     private void apply() {
         if (runner == null) return;
-        renderer.setParallax(strength / 100f, head.x(), invertY ? -head.y() : head.y(), MAX_SHIFT);
+        renderer.setParallax(strength / 100f, head.x(), head.y(), MAX_SHIFT);
         view.requestRender();
-    }
-
-    private static byte[] flipRows(byte[] in, int w, int h) {
-        byte[] out = new byte[w * h];
-        for (int y = 0; y < h; y++) System.arraycopy(in, y * w, out, (h - 1 - y) * w, w);
-        return out;
     }
 
     @Override public void onSensorChanged(SensorEvent e) {
