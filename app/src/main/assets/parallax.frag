@@ -33,7 +33,12 @@ float refine(vec2 uv)
 			total += w;
 		}
 	}
-	return sum / total;
+	float d = sum / total;
+	// Grow the foreground by about 1.5 depth texels, so the subject's mixed-colour fringe moves with the subject.
+	vec2 o = 1.5 / uDepthSize;
+	float m = max(max(textureLod(ps1, uv + vec2(o.x, 0.0), 0.0).r, textureLod(ps1, uv - vec2(o.x, 0.0), 0.0).r),
+	              max(textureLod(ps1, uv + vec2(0.0, o.y), 0.0).r, textureLod(ps1, uv - vec2(0.0, o.y), 0.0).r));
+	return m - d > 0.15 ? m : d;
 }
 
 void main()
