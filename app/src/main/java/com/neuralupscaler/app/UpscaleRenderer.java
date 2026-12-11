@@ -193,6 +193,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     // Parallax ("window") pass: strength, eye offset and the depth map arrive from other threads, the pass itself runs on the GL thread.
     private int progPar, parFbo, parTex, parW, parH, depthTex, depthW, depthH;
     private int refFbo, refTex, refW, refH;
+    private float shownK, shownX, shownY;   // the warp applied to the picture, 0 if none
     private volatile float parStrength, parEyeX, parEyeY, parMaxShift = 0.03f;
     private volatile byte[] pendingDepth;
     private int pendingDepthW, pendingDepthH;
@@ -819,6 +820,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     /** Returns the texture to upscale: a parallax-warped copy of [tex], or [tex] itself when the effect is off or has no depth yet. */
     private int parallaxSource(int tex, int w, int h) {
+        shownK = 0f;
         captureForDepth(tex);
         syncDepth();
         final float s = motionGate == null ? parStrength : parStrength * motionGate.strength();
@@ -867,6 +869,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glViewport(0, 0, w, h);
         drawQuad();
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        shownK = s * parMaxShift; shownX = parEyeX; shownY = parEyeY;
         return parTex;
     }
 
@@ -1235,9 +1238,23 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             + "uniform float uLod;\n"
             + "uniform vec2 uRad;\n"
             + "uniform float uMode;\n"
+            + "uniform highp sampler2D uDepth;\n"
+            + "uniform float uK;\n"
+            + "uniform vec2 uShift;\n"
+            // Same march as parallax.frag, so the restored face lands where the warped one did.
+            + "vec2 warp(vec2 uv) {\n"
+            + "  if (uK <= 0.0) return uv;\n"
+            + "  vec2 base = 0.5 + (uv - 0.5) * (1.0 - uK), far = base; float fd = 2.0;\n"
+            + "  for (int i = 0; i <= 12; i++) {\n"
+            + "    float t = 1.0 - float(i) / 12.0; vec2 u = base + uShift * (t - 0.5); float d = textureLod(uDepth, u, 0.0).r;\n"
+            + "    if (d < fd) { fd = d; far = u; }\n"
+            + "    if (d >= t && d - t <= 0.15) { vec2 h = base + uShift * (d - 0.5); return abs(textureLod(uDepth, h, 0.0).r - d) > 0.1 ? u : h; }\n"
+            + "  }\n"
+            + "  return far;\n"
+            + "}\n"
             + "out vec4 outColor;\n"
             + "void main() {\n"
-            + "  vec2 p = vec2(gl_FragCoord.x / uSurf.x, 1.0 - gl_FragCoord.y / uSurf.y) * uCap;\n"
+            + "  vec2 p = warp(vec2(gl_FragCoord.x / uSurf.x, 1.0 - gl_FragCoord.y / uSurf.y)) * uCap;\n"
             + "  vec2 q = vec2(uM.x * p.x - uM.y * p.y + uM.z, uM.y * p.x + uM.x * p.y + uM.w);\n"
             + "  float r = length((q - vec2(256.0, 282.0)) / uRad);\n"
             + "  float mask = 1.0 - smoothstep(0.62, 1.0, r);\n"
@@ -1347,8 +1364,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 float sx = p[0] / f.capW * surfW, sy = (1f - p[1] / f.capH) * surfH;
                 x0 = Math.min(x0, sx); x1 = Math.max(x1, sx); y0 = Math.min(y0, sy); y1 = Math.max(y1, sy);
             }
-            final int bx = Math.max(0, (int) x0 - 2), by = Math.max(0, (int) y0 - 2);
-            final int bw = Math.min(surfW, (int) x1 + 3) - bx, bh = Math.min(surfH, (int) y1 + 3) - by;
+            final int mx = (int) (shownK * surfW) + 2, my = (int) (shownK * surfH) + 2;   // room for the warp
+            final int bx = Math.max(0, (int) x0 - mx), by = Math.max(0, (int) y0 - my);
+            final int bw = Math.min(surfW, (int) x1 + mx + 1) - bx, bh = Math.min(surfH, (int) y1 + my + 1) - by;
             if (bw <= 0 || bh <= 0) continue;
 
             if (!armed) {
@@ -1362,6 +1380,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uLod"), 3f);
                 GLES20.glUniform1i(GLES20.glGetUniformLocation(progFace, "uFrame"), 1);
                 GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uTrust"), FaceMath.TRUST_LO, FaceMath.TRUST_HI);
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE2);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, refTex);
+                GLES20.glUniform1i(GLES20.glGetUniformLocation(progFace, "uDepth"), 2);
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(progFace, "uK"), shownK);
+                GLES20.glUniform2f(GLES20.glGetUniformLocation(progFace, "uShift"), shownK * shownX, shownK * shownY);
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTex);
             }
