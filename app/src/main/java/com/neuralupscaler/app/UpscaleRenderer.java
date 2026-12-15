@@ -536,7 +536,73 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     }
 
     @Override
+    /** Per-stage numbers for the diagnostics report. */
+    public String diagReport(String depthStatus) {
+        final FaceRestorer f = faces;
+        final SrEngine sr = neuralEngine;
+        return diag.pacing()
+                + "\nmode " + mode + " | interpolation " + (interpWasOn ? "on" : "off") + String.format(java.util.Locale.US, " | flow %.1f ms", flowMs)
+                + "\nsurface " + surfW + "x" + surfH + " | source " + fboW + "x" + fboH + (neuralEngine != null ? " | SR out " + srW + "x" + srH : "")
+                + "\nSR: " + (sr == null ? "none" : sr.backend + String.format(java.util.Locale.US, " | full-frame benchmark %.1f ms", sr.lastBenchMs()))
+                + "\nfaces: " + (f == null ? "off" : f.info())
+                + "\ndepth: " + depthStatus
+                + "\nrelight structure " + structure + " tone " + tone + " | deinterlace " + deinterlace + "\n";
+    }
+
+    private final Diagnostics diag = new Diagnostics();
+    private volatile float flowMs;
+    private boolean diagNew;
+    private volatile java.util.function.Consumer<int[][]> captureTo;
+
+    public void resetDiagnostics() { diag.reset(); }
+
+    /** Asks for the next presented frame, before and after processing. The callback gets {before, beforeSize, after, afterSize} on the GL thread. */
+    public void captureNextFrame(java.util.function.Consumer<int[][]> done) { captureTo = done; }
+
+    private int[] readRows(int w, int h, boolean flip) {
+        final java.nio.ByteBuffer bb = java.nio.ByteBuffer.allocateDirect(w * h * 4).order(java.nio.ByteOrder.nativeOrder());
+        GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bb);
+        final java.nio.IntBuffer ib = bb.asIntBuffer();
+        final int[] px = new int[w * h];
+        for (int y = 0; y < h; y++) {
+            final int row = flip ? h - 1 - y : y;
+            for (int x = 0; x < w; x++) {
+                final int p = ib.get(row * w + x);   // bytes R G B A in memory order
+                final int r = p & 0xFF, g = (p >> 8) & 0xFF, b = (p >> 16) & 0xFF;
+                px[y * w + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+        }
+        return px;
+    }
+
+    @Override
     public void onDrawFrame(GL10 gl) {
+        diagNew = false;
+        drawFrameInner(gl);
+        if (diagNew) diag.onNewFrame(System.nanoTime());
+        final java.util.function.Consumer<int[][]> done = captureTo;
+        if (done == null) return;
+        captureTo = null;
+        try {
+            final int[][] out = new int[4][];
+            final int[] id = new int[1];
+            GLES20.glGenFramebuffers(1, id, 0);
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, id[0]);
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, fboTex, 0);
+            out[0] = readRows(fboW, fboH, false);   // the texture is stored top row first
+            out[1] = new int[]{fboW, fboH};
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            GLES20.glDeleteFramebuffers(1, id, 0);
+            out[2] = readRows(surfW, surfH, true);
+            out[3] = new int[]{surfW, surfH};
+            done.accept(out);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Diagnostic capture failed: " + e.getMessage());
+            done.accept(null);
+        }
+    }
+
+    private void drawFrameInner(GL10 gl) {
         boolean newFrame = false;
         long tsNs = 0;
         if (surfaceTexture != null && frameAvailable.getAndSet(false)) {
@@ -546,6 +612,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 tsNs = surfaceTexture.getTimestamp();
                 hasFrame = true;
                 newFrame = true;
+                diagNew = true;
             } catch (RuntimeException e) {
                 Log.w(TAG, "updateTexImage failed", e);
             }
@@ -1230,6 +1297,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     /** Warps the previous and the current frame to their midpoint into midTex. */
     private boolean drawMid(FlowEngine.Result r, boolean neuralDomain) {
+        flowMs = r.ms;
         try {
             final int w = neuralDomain ? srW : fboW, h = neuralDomain ? srH : fboH;
             final int tA = neuralDomain ? srTexRing[prevIdx] : ringTex[prevIdx], tB = neuralDomain ? srTexRing[cur] : ringTex[cur];
