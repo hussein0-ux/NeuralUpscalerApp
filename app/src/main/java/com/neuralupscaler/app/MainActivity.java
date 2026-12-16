@@ -1113,6 +1113,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     }
 
     private void openUri(Uri uri, boolean play, long startMs) {
+        if (YoutubeUrl.isYoutube(uri.toString())) { openYoutube(uri, play, startMs); return; }
         String saved = prefs.getString("urlHeaders:" + uri, null);
         openUri(uri, play, startMs, UrlSniffer.parseHeaders(saved));
     }
@@ -1722,5 +1723,41 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         player.prepare();
         player.setPlayWhenReady(pw);
         Toast.makeText(this, "Loaded " + name, Toast.LENGTH_SHORT).show();
+    }
+
+    private void openYoutube(Uri link, boolean play, long startMs) {
+        hasMedia = true;
+        emptyState.setVisibility(View.GONE);
+        titleText.setText("YouTube: finding the stream...");
+        new Thread(() -> {
+            try {
+                final YoutubeResolver.Streams s = YoutubeResolver.resolve(link.toString());
+                runOnUiThread(() -> playYoutube(s, play, startMs, s.video != null && s.audio != null));
+            } catch (Exception e) {
+                runOnUiThread(() -> titleText.setText("YouTube failed: " + e.getMessage()));
+            }
+        }).start();
+    }
+
+    private void playYoutube(YoutubeResolver.Streams s, boolean play, long startMs, boolean merged) {
+        titleText.setText(s.title);
+        final androidx.media3.datasource.DefaultHttpDataSource.Factory http = new androidx.media3.datasource.DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true);
+        final androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory f = new androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(http);
+        final androidx.media3.exoplayer.source.MediaSource src = merged
+                ? new androidx.media3.exoplayer.source.MergingMediaSource(f.createMediaSource(MediaItem.fromUri(s.video)), f.createMediaSource(MediaItem.fromUri(s.audio)))
+                : f.createMediaSource(MediaItem.fromUri(s.muxed != null ? s.muxed : s.video));
+        player.setMediaSource(src, startMs);
+        player.prepare();
+        player.setPlayWhenReady(play);
+        showControls();
+        if (merged && s.muxed != null) {   // separate streams can be refused; fall back once to the single-file stream
+            player.addListener(new androidx.media3.common.Player.Listener() {
+                @Override public void onPlayerError(androidx.media3.common.PlaybackException error) {
+                    player.removeListener(this);
+                    playYoutube(s, true, player.getCurrentPosition(), false);
+                }
+            });
+        }
     }
 }
