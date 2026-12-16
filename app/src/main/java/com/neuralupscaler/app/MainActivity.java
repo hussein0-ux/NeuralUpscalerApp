@@ -48,7 +48,11 @@ import androidx.media3.common.text.Cue;
 import androidx.media3.common.text.CueGroup;
 import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
+import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.audio.AudioSink;
 import androidx.media3.exoplayer.audio.DefaultAudioSink;
 
@@ -78,6 +82,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private static final String[] MODE_NAMES = {"Off (bilinear)", "Bicubic", "Snapdragon GSR", "Custom TFLite"};
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private DefaultHttpDataSource.Factory httpFactory;
+    private int openToken;   // a newer open cancels the result of an older, slower probe
     private SharedPreferences prefs;
     private ParallaxController parallax;
     private ExoPlayer player;
@@ -450,7 +456,15 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                         .build();
             }
         };
-        player = new ExoPlayer.Builder(this, renderers).build();
+        // One HTTP data source for every URL: cross-protocol redirects, a browser-like User-Agent and per-open headers.
+        httpFactory = new DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+                .setUserAgent(UrlProbe.DEFAULT_UA)
+                .setConnectTimeoutMs(15000)
+                .setReadTimeoutMs(15000);
+        player = new ExoPlayer.Builder(this, renderers)
+                .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, httpFactory)))
+                .build();
         player.setAudioAttributes(new AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true);
         player.setHandleAudioBecomingNoisy(true);
@@ -515,7 +529,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
             @Override
             public void onPlayerError(PlaybackException e) {
-                Toast.makeText(MainActivity.this, "Playback error: " + e.getErrorCodeName(), Toast.LENGTH_LONG).show();
+                String msg = describeError(e);
+                android.util.Log.e("NeuralUpscaler", "Playback error: " + msg, e);
+                Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
             }
         });
         player.setPlaybackSpeed(SPEEDS[speedIndex]);
@@ -1097,6 +1113,11 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     }
 
     private void openUri(Uri uri, boolean play, long startMs) {
+        String saved = prefs.getString("urlHeaders:" + uri, null);
+        openUri(uri, play, startMs, UrlSniffer.parseHeaders(saved));
+    }
+
+    private void openUri(Uri uri, boolean play, long startMs, java.util.Map<String, String> headers) {
         hasMedia = true;
         folderIdx = folderUris.indexOf(uri); // -1 when this video is not from the chosen folder, so Next / Previous stay off
         updateEpisodeButtons();
@@ -1104,10 +1125,61 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         titleText.setText(displayName(uri));
         sliderMax = -1;
         subtitleText.setVisibility(View.GONE);
-        player.setMediaItem(MediaItem.fromUri(uri), startMs);
+        final int token = ++openToken;
+        final String url = uri.toString();
+        if (!UrlSniffer.isNetwork(url)) {
+            startPlayback(MediaItem.fromUri(uri), play, startMs, headers);
+            return;
+        }
+        // A web address: look at what it really is first (off the UI thread), so a wrong extension, a redirect,
+        // a DASH or Smooth manifest, or an HTML page is handled instead of failing inside the extractor.
+        Toast.makeText(this, "Opening...", Toast.LENGTH_SHORT).show();
+        final java.util.Map<String, String> hdr = headers;
+        new Thread(() -> {
+            final UrlProbe.Result r = UrlProbe.probe(url, hdr, 10000);
+            runOnUiThread(() -> {
+                if (token != openToken || isFinishing()) return;
+                if (r.blocksPlayback()) {
+                    hasMedia = false;
+                    emptyState.setVisibility(View.VISIBLE);
+                    Toast.makeText(this, r.problem != null ? r.problem : "Cannot play this address.", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                MediaItem.Builder b = new MediaItem.Builder().setUri(r.finalUrl != null ? r.finalUrl : url);
+                String mime = UrlSniffer.mimeFor(r.kind);
+                if (mime != null) b.setMimeType(mime);
+                startPlayback(b.build(), play, startMs, hdr);
+            });
+        }, "url-probe").start();
+    }
+
+    private void startPlayback(MediaItem item, boolean play, long startMs, java.util.Map<String, String> headers) {
+        if (httpFactory != null) httpFactory.setDefaultRequestProperties(headers != null ? headers : new java.util.HashMap<String, String>());
+        player.setMediaItem(item, startMs);
         player.prepare();
         player.setPlayWhenReady(play);
         showControls();
+    }
+
+    /** Names the real cause (HTTP status, host, manifest vs container) instead of only the Media3 error code. */
+    private static String describeError(PlaybackException e) {
+        StringBuilder sb = new StringBuilder("Playback error: ").append(e.getErrorCodeName());
+        for (Throwable t = e.getCause(); t != null; t = t.getCause()) {
+            if (t instanceof HttpDataSource.InvalidResponseCodeException) {
+                int code = ((HttpDataSource.InvalidResponseCodeException) t).responseCode;
+                String why = UrlSniffer.explainStatus(code);
+                return why != null ? why : sb.append(" (HTTP ").append(code).append(")").toString();
+            }
+            if (t instanceof HttpDataSource.HttpDataSourceException && t.getCause() != null) continue;
+            if (t.getMessage() != null && !t.getMessage().isEmpty() && t.getCause() == null) {
+                sb.append(": ").append(t.getMessage());
+                break;
+            }
+        }
+        if (e.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+                || e.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED)
+            sb.append(". This is not a video stream the player can read. Try the direct video link.");
+        return sb.toString();
     }
 
     // ---------------------------------------------------------------------------------------------------
@@ -1534,18 +1606,27 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     private void showUrlDialog() {
         final EditText input = new EditText(this);
-        input.setHint("https://example.com/video.mp4 or .m3u8");
+        input.setHint("https://example.com/video.mp4 (.m3u8, .mpd, rtsp://, any direct link)");
         input.setSingleLine(true);
-        FrameLayout box = new FrameLayout(this);
+        final EditText hdrIn = new EditText(this);
+        hdrIn.setHint("Optional headers, one per line:\nReferer: https://site.com/\nUser-Agent: ...");
+        hdrIn.setMinLines(2);
+        hdrIn.setGravity(android.view.Gravity.TOP);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(20 * getResources().getDisplayMetrics().density);
         box.setPadding(pad, pad / 2, pad, 0);
         box.addView(input);
+        box.addView(hdrIn);
         new MaterialAlertDialogBuilder(this)
                 .setTitle("Open URL")
                 .setView(box)
                 .setPositiveButton("Play", (d, w) -> {
-                    String u = input.getText().toString().trim();
-                    if (!u.isEmpty()) openUri(Uri.parse(u), true, 0);
+                    String u = UrlSniffer.normalise(input.getText().toString());
+                    if (u.isEmpty()) return;
+                    String h = hdrIn.getText().toString();
+                    prefs.edit().putString("urlHeaders:" + Uri.parse(u), h).apply();
+                    openUri(Uri.parse(u), true, 0, UrlSniffer.parseHeaders(h));
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
