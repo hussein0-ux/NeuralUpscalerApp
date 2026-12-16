@@ -1120,6 +1120,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     private void openUri(Uri uri, boolean play, long startMs, java.util.Map<String, String> headers) {
         if (YoutubeUrl.isYoutube(uri.toString())) { openYoutube(uri, play, startMs); return; }   // YOUTUBE-ENTRY
+        if (openDrm(uri, play, startMs)) return;   // DRM-ENTRY
         hasMedia = true;
         folderIdx = folderUris.indexOf(uri); // -1 when this video is not from the chosen folder, so Next / Previous stay off
         updateEpisodeButtons();
@@ -1780,5 +1781,36 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             titleText.setText(url);
             startPlayback(b.build(), play, startMs, headers);
         });
+    }
+
+    /** Widevine: "https://host/stream.mpd#widevine=<licence URL, encoded>&lh=<Header:Value, encoded>". Returns false for ordinary addresses. */
+    private boolean openDrm(Uri uri, boolean play, long startMs) {
+        final String frag = uri.getEncodedFragment();
+        if (frag == null || !frag.contains("widevine=")) return false;
+        String license = null;
+        final java.util.Map<String, String> licenseHeaders = new java.util.LinkedHashMap<>();
+        for (String part : frag.split("&")) {
+            final int eq = part.indexOf('=');
+            if (eq < 0) continue;
+            final String key = part.substring(0, eq), value = Uri.decode(part.substring(eq + 1));
+            if (key.equals("widevine")) license = value;
+            else if (key.equals("lh")) {
+                final int colon = value.indexOf(':');
+                if (colon > 0) licenseHeaders.put(value.substring(0, colon).trim(), value.substring(colon + 1).trim());
+            }
+        }
+        if (license == null || license.isEmpty()) return false;
+        final String stream = uri.buildUpon().fragment(null).build().toString();
+        hasMedia = true;
+        emptyState.setVisibility(View.GONE);
+        titleText.setText(stream);
+        final MediaItem.DrmConfiguration drm = new MediaItem.DrmConfiguration.Builder(C.WIDEVINE_UUID)
+                .setLicenseUri(license).setLicenseRequestHeaders(licenseHeaders).setMultiSession(true).build();
+        final MediaItem.Builder b = new MediaItem.Builder().setUri(stream).setDrmConfiguration(drm);
+        final String lower = stream.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains(".m3u8")) b.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8);
+        else if (lower.contains(".mpd")) b.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_MPD);
+        startPlayback(b.build(), play, startMs, null);
+        return true;
     }
 }
