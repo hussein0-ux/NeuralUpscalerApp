@@ -535,7 +535,6 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         view.requestRender();
     }
 
-    @Override
     /** Per-stage numbers for the diagnostics report. */
     public String diagReport(String depthStatus) {
         final FaceRestorer f = faces;
