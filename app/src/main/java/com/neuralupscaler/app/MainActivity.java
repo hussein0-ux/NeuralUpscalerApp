@@ -1141,6 +1141,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             final UrlProbe.Result r = UrlProbe.probe(url, hdr, 10000);
             runOnUiThread(() -> {
                 if (token != openToken || isFinishing()) return;
+                if (r.blocksPlayback() && url.regionMatches(true, 0, "http", 0, 4)) { sniffInWebView(url, r.problem, play, startMs, token); return; }   // WEB-SNIFF
                 if (r.blocksPlayback()) {
                     hasMedia = false;
                     emptyState.setVisibility(View.VISIBLE);
@@ -1760,5 +1761,24 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 }
             });
         }
+    }
+
+    /** The address is a page the probe could not play: open it in a hidden browser and use the video it requests. */
+    private void sniffInWebView(String url, String problem, boolean play, long startMs, int token) {
+        Toast.makeText(this, "Reading the page like a browser...", Toast.LENGTH_SHORT).show();
+        WebSniffer.sniff(this, url, 25000, (media, headers) -> {
+            if (token != openToken || isFinishing()) return;
+            if (media == null) {
+                hasMedia = false;
+                emptyState.setVisibility(View.VISIBLE);
+                Toast.makeText(this, (problem != null ? problem : "Cannot play this address.") + " The page showed no video address (it may be protected or need a login).", Toast.LENGTH_LONG).show();
+                return;
+            }
+            final MediaItem.Builder b = new MediaItem.Builder().setUri(media);
+            if (media.toLowerCase(java.util.Locale.ROOT).contains(".m3u8")) b.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8);
+            else if (media.toLowerCase(java.util.Locale.ROOT).contains(".mpd")) b.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_MPD);
+            titleText.setText(url);
+            startPlayback(b.build(), play, startMs, headers);
+        });
     }
 }
