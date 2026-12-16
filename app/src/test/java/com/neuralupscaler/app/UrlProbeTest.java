@@ -58,6 +58,13 @@ public class UrlProbeTest {
         server.createContext("/range", ex -> { lastRange.set(ex.getRequestHeaders().getFirst("Range")); body(ex, 206, "video/mp4", mp4()); });
         server.createContext("/missing", ex -> body(ex, 404, "text/html", "x".getBytes()));
         server.createContext("/norange", ex -> body(ex, 200, null, mp4()));   // ignores Range, sends everything
+        server.createContext("/real.mp4", ex -> body(ex, 200, "video/mp4", mp4()));
+        server.createContext("/watch", ex -> body(ex, 200, "text/html",
+                ("<html><head><title>t</title></head><body><video><source src=\"/real.mp4\"></video></body></html>").getBytes()));
+        server.createContext("/watch2", ex -> body(ex, 200, "text/html",
+                ("<html><script>var p={\"file\":\"" + base.replace("/", "\\/") + "\\/real.mp4\"}</script></html>").getBytes()));
+        server.createContext("/dead", ex -> body(ex, 200, "text/html",
+                "<html><video src=\"/missing\"></video></html>".getBytes()));
         server.start();
     }
 
@@ -147,5 +154,24 @@ public class UrlProbeTest {
         UrlProbe.Result r = UrlProbe.probe("rtsp://cam/s", Collections.<String, String>emptyMap(), 1000);
         assertEquals(UrlSniffer.Kind.RTSP, r.kind);
         assertEquals(null, r.problem);
+    }
+
+    @Test public void webPageWithVideoTagResolvesToTheVideo() {
+        UrlProbe.Result r = probe("/watch");
+        assertEquals(UrlSniffer.Kind.PROGRESSIVE, r.kind);
+        assertEquals(base + "/real.mp4", r.finalUrl);
+        assertEquals(base + "/watch", r.pageUrl);
+        assertTrue(!r.blocksPlayback());
+    }
+
+    @Test public void webPageWithEscapedJsonLink() {
+        UrlProbe.Result r = probe("/watch2");
+        assertEquals(base + "/real.mp4", r.finalUrl);
+    }
+
+    @Test public void webPageWhoseLinkIsDeadStaysBlocked() {
+        UrlProbe.Result r = probe("/dead");
+        assertEquals(UrlSniffer.Kind.HTML, r.kind);
+        assertTrue(r.blocksPlayback());
     }
 }

@@ -1148,7 +1148,15 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 MediaItem.Builder b = new MediaItem.Builder().setUri(r.finalUrl != null ? r.finalUrl : url);
                 String mime = UrlSniffer.mimeFor(r.kind);
                 if (mime != null) b.setMimeType(mime);
-                startPlayback(b.build(), play, startMs, hdr);
+                java.util.Map<String, String> use = new java.util.LinkedHashMap<>();
+                if (hdr != null) use.putAll(hdr);
+                if (r.pageUrl != null) {   // the video was found inside a web page: the player must ask the way the page did
+                    boolean has = false;
+                    for (String k : use.keySet()) if (k.equalsIgnoreCase("Referer")) has = true;
+                    if (!has) use.put("Referer", r.pageUrl);
+                    Toast.makeText(this, "Found the video inside that page", Toast.LENGTH_SHORT).show();
+                }
+                startPlayback(b.build(), play, startMs, use);
             });
         }, "url-probe").start();
     }
