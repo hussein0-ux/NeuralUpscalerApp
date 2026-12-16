@@ -1119,6 +1119,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     }
 
     private void openUri(Uri uri, boolean play, long startMs, java.util.Map<String, String> headers) {
+        if (YoutubeUrl.isYoutube(uri.toString())) { openYoutube(uri, play, startMs); return; }   // YOUTUBE-ENTRY
         hasMedia = true;
         folderIdx = folderUris.indexOf(uri); // -1 when this video is not from the chosen folder, so Next / Previous stay off
         updateEpisodeButtons();
