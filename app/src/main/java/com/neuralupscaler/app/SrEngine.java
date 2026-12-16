@@ -274,6 +274,8 @@ final class SrEngine implements AutoCloseable {
     private float fullFrameMs = -1f;
 
     /** Median ms for write + NPU run + read-back of one full frame. Blocking: call off the GL/UI thread. */
+    float lastBenchMs() { return fullFrameMs; }
+
     float benchmarkFullFrameMs() {
         if (fullFrameMs >= 0f) return fullFrameMs;
         byte[] in = new byte[tileW * tileH * 3];

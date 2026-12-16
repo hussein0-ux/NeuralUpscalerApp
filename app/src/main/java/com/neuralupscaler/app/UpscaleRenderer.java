@@ -125,7 +125,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private static final String GRAY_FRAG = "#version 300 es\nprecision highp float;\nuniform highp sampler2D src;\nuniform vec2 uSize;\nout vec4 outColor;\nvoid main() {\n  ivec2 p = ivec2(gl_FragCoord.xy);\n  vec4 o = vec4(0.0);\n  for (int k = 0; k < 4; k++) {\n    vec2 uv = (vec2(float(p.x * 4 + k) + 0.5, float(p.y) + 0.5)) / uSize;\n    o[k] = dot(texture(src, uv).rgb, vec3(0.299, 0.587, 0.114));\n  }\n  outColor = o;\n}";
     // WARP_FRAG: mid-point frame from A and B. flow.rg = A->B, flow.ba = B->A (flow-grid pixels). Pull-back by fixed-point
     // iteration, forward/backward consistency weights, cross-fade where the two warps disagree. Output is stored top row first.
-    private static final String WARP_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D texA;\nuniform highp sampler2D texB;\nuniform highp sampler2D flow;\nuniform vec2 uFlowSize;\nuniform float uT;\nuniform float uEScale;\nout vec4 outColor;\nvec2 F0(vec2 q) { return textureLod(flow, q, 0.0).rg; }\nvec2 F1(vec2 q) { return textureLod(flow, q, 0.0).ba; }\nvec3 A(vec2 q) { return textureLod(texA, q, 0.0).rgb; }\nvec3 B(vec2 q) { return textureLod(texB, q, 0.0).rgb; }\nvoid main() {\n  vec2 uv = vec2(in_TEXCOORD0.x, 1.0 - in_TEXCOORD0.y);\n  vec2 inv = 1.0 / uFlowSize;\n  vec2 q0 = uv, q1 = uv, f0 = vec2(0.0), f1 = vec2(0.0);\n  for (int i = 0; i < 3; i++) { f0 = F0(q0); q0 = uv - uT * f0 * inv; }\n  for (int i = 0; i < 3; i++) { f1 = F1(q1); q1 = uv - (1.0 - uT) * f1 * inv; }\n  float e0 = length(f0 + F1(q0 + f0 * inv)) * uEScale;\n  float e1 = length(f1 + F0(q1 + f1 * inv)) * uEScale;\n  float w0 = 1.0 - smoothstep(0.5, 3.0, e0);\n  float w1 = 1.0 - smoothstep(0.5, 3.0, e1);\n  vec3 i0 = A(q0), i1 = B(q1);\n  vec3 col = (w0 * i0 + w1 * i1 + 0.025 * (i0 + i1)) / (w0 + w1 + 0.05);\n  vec2 o = vec2(4.0 / 1920.0, 4.0 / 1080.0);\n  float d = dot(abs(i0 - i1), vec3(0.3333));\n  d += dot(abs(A(q0 + vec2(o.x, 0.0)) - B(q1 + vec2(o.x, 0.0))), vec3(0.3333));\n  d += dot(abs(A(q0 - vec2(o.x, 0.0)) - B(q1 - vec2(o.x, 0.0))), vec3(0.3333));\n  d += dot(abs(A(q0 + vec2(0.0, o.y)) - B(q1 + vec2(0.0, o.y))), vec3(0.3333));\n  d += dot(abs(A(q0 - vec2(0.0, o.y)) - B(q1 - vec2(0.0, o.y))), vec3(0.3333));\n  float fb = smoothstep(0.06, 0.20, d * 0.2);\n  vec3 cf = 0.5 * (A(uv) + B(uv));\n  outColor = vec4(mix(col, cf, fb), 1.0);\n}";
+    private static final String WARP_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D texA;\nuniform highp sampler2D texB;\nuniform highp sampler2D flow;\nuniform vec2 uFlowSize;\nuniform float uT;\nuniform float uEScale;\nout vec4 outColor;\nvec2 F0(vec2 q) { return textureLod(flow, q, 0.0).rg; }\nvec2 F1(vec2 q) { return textureLod(flow, q, 0.0).ba; }\nvec3 A(vec2 q) { return textureLod(texA, q, 0.0).rgb; }\nvec3 B(vec2 q) { return textureLod(texB, q, 0.0).rgb; }\nvoid main() {\n  vec2 uv = vec2(in_TEXCOORD0.x, 1.0 - in_TEXCOORD0.y);\n  vec2 inv = 1.0 / uFlowSize;\n  vec2 q0 = uv, q1 = uv, f0 = vec2(0.0), f1 = vec2(0.0);\n  for (int i = 0; i < 3; i++) { f0 = F0(q0); q0 = uv - uT * f0 * inv; }\n  for (int i = 0; i < 3; i++) { f1 = F1(q1); q1 = uv - (1.0 - uT) * f1 * inv; }\n  float e0 = length(f0 + F1(q0 + f0 * inv)) * uEScale;\n  float e1 = length(f1 + F0(q1 + f1 * inv)) * uEScale;\n  float w0 = 1.0 - smoothstep(0.4, 2.0, e0);\n  float w1 = 1.0 - smoothstep(0.4, 2.0, e1);\n  vec3 i0 = A(q0), i1 = B(q1);\n  vec3 col = (w0 * i0 + w1 * i1 + 0.025 * (i0 + i1)) / (w0 + w1 + 0.05);\n  vec2 o = vec2(4.0 / 1920.0, 4.0 / 1080.0);\n  float d = dot(abs(i0 - i1), vec3(0.3333));\n  d += dot(abs(A(q0 + vec2(o.x, 0.0)) - B(q1 + vec2(o.x, 0.0))), vec3(0.3333));\n  d += dot(abs(A(q0 - vec2(o.x, 0.0)) - B(q1 - vec2(o.x, 0.0))), vec3(0.3333));\n  d += dot(abs(A(q0 + vec2(0.0, o.y)) - B(q1 + vec2(0.0, o.y))), vec3(0.3333));\n  d += dot(abs(A(q0 - vec2(0.0, o.y)) - B(q1 - vec2(0.0, o.y))), vec3(0.3333));\n  float fb = smoothstep(0.05, 0.16, d * 0.2);\n  vec3 cf = uT < 0.5 ? A(uv) : B(uv);\n  outColor = vec4(mix(col, cf, fb), 1.0);\n}";
 
     private static final float[] QUAD = {
             -1f, -1f, 0f, 1f,
@@ -535,8 +535,73 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         view.requestRender();
     }
 
+    /** Per-stage numbers for the diagnostics report. */
+    public String diagReport(String depthStatus) {
+        final FaceRestorer f = faces;
+        final SrEngine sr = neuralEngine;
+        return diag.pacing()
+                + "\nmode " + mode + " | interpolation " + (interpWasOn ? "on" : "off") + String.format(java.util.Locale.US, " | flow %.1f ms", flowMs)
+                + "\nsurface " + surfW + "x" + surfH + " | source " + fboW + "x" + fboH + (neuralEngine != null ? " | SR out " + srW + "x" + srH : "")
+                + "\nSR: " + (sr == null ? "none" : sr.backend + String.format(java.util.Locale.US, " | full-frame benchmark %.1f ms", sr.lastBenchMs()))
+                + "\nfaces: " + (f == null ? "off" : f.info())
+                + "\ndepth: " + depthStatus
+                + "\nrelight structure " + structure + " tone " + tone + " | deinterlace " + deinterlace + "\n";
+    }
+
+    private final Diagnostics diag = new Diagnostics();
+    private volatile float flowMs;
+    private boolean diagNew;
+    private volatile java.util.function.Consumer<int[][]> captureTo;
+
+    public void resetDiagnostics() { diag.reset(); }
+
+    /** Asks for the next presented frame, before and after processing. The callback gets {before, beforeSize, after, afterSize} on the GL thread. */
+    public void captureNextFrame(java.util.function.Consumer<int[][]> done) { captureTo = done; }
+
+    private int[] readRows(int w, int h, boolean flip) {
+        final java.nio.ByteBuffer bb = java.nio.ByteBuffer.allocateDirect(w * h * 4).order(java.nio.ByteOrder.nativeOrder());
+        GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bb);
+        final java.nio.IntBuffer ib = bb.asIntBuffer();
+        final int[] px = new int[w * h];
+        for (int y = 0; y < h; y++) {
+            final int row = flip ? h - 1 - y : y;
+            for (int x = 0; x < w; x++) {
+                final int p = ib.get(row * w + x);   // bytes R G B A in memory order
+                final int r = p & 0xFF, g = (p >> 8) & 0xFF, b = (p >> 16) & 0xFF;
+                px[y * w + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+        }
+        return px;
+    }
+
     @Override
     public void onDrawFrame(GL10 gl) {
+        diagNew = false;
+        drawFrameInner(gl);
+        if (diagNew) diag.onNewFrame(System.nanoTime());
+        final java.util.function.Consumer<int[][]> done = captureTo;
+        if (done == null) return;
+        captureTo = null;
+        try {
+            final int[][] out = new int[4][];
+            final int[] id = new int[1];
+            GLES20.glGenFramebuffers(1, id, 0);
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, id[0]);
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, fboTex, 0);
+            out[0] = readRows(fboW, fboH, false);   // the texture is stored top row first
+            out[1] = new int[]{fboW, fboH};
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            GLES20.glDeleteFramebuffers(1, id, 0);
+            out[2] = readRows(surfW, surfH, true);
+            out[3] = new int[]{surfW, surfH};
+            done.accept(out);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Diagnostic capture failed: " + e.getMessage());
+            done.accept(null);
+        }
+    }
+
+    private void drawFrameInner(GL10 gl) {
         boolean newFrame = false;
         long tsNs = 0;
         if (surfaceTexture != null && frameAvailable.getAndSet(false)) {
@@ -546,6 +611,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 tsNs = surfaceTexture.getTimestamp();
                 hasFrame = true;
                 newFrame = true;
+                diagNew = true;
             } catch (RuntimeException e) {
                 Log.w(TAG, "updateTexImage failed", e);
             }
@@ -1230,6 +1296,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     /** Warps the previous and the current frame to their midpoint into midTex. */
     private boolean drawMid(FlowEngine.Result r, boolean neuralDomain) {
+        flowMs = r.ms;
         try {
             final int w = neuralDomain ? srW : fboW, h = neuralDomain ? srH : fboH;
             final int tA = neuralDomain ? srTexRing[prevIdx] : ringTex[prevIdx], tB = neuralDomain ? srTexRing[cur] : ringTex[cur];

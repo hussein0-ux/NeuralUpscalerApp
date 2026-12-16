@@ -35,6 +35,23 @@ final class ParallaxController implements SensorEventListener {
     private int strength;
     private volatile DepthRunner runner;
     private TextView status;
+    private android.widget.Button saveBtn;
+
+    private void saveReport() {
+        final DepthRunner r = runner;
+        final String text = Diagnostics.header(activity, prefs.getAll()) + renderer.diagReport(r == null ? "off" : r.getStatus());
+        saveBtn.setEnabled(false);
+        renderer.captureNextFrame(px -> new Thread(() -> {
+            String msg;
+            try {
+                msg = "Saved to " + (px == null ? Diagnostics.save(activity, text, null, 0, 0, null, 0, 0)
+                        : Diagnostics.save(activity, text, px[0], px[1][0], px[1][1], px[2], px[3][0], px[3][1]));
+            } catch (Exception e) { msg = "Could not save: " + e.getMessage(); }
+            final String shown = msg;
+            activity.runOnUiThread(() -> { saveBtn.setEnabled(true); android.widget.Toast.makeText(activity, shown, android.widget.Toast.LENGTH_LONG).show(); });
+        }).start());
+        view.requestRender();
+    }
 
     private final Runnable showStatus = new Runnable() {
         @Override public void run() {
@@ -96,6 +113,12 @@ final class ParallaxController implements SensorEventListener {
             view.requestRender();
         }));
         renderer.setDeinterlace(prefs.getBoolean("deinterlace", false));
+        box.addView(toggle("Diagnostics", false, v -> { if (v) renderer.resetDiagnostics(); saveBtn.setEnabled(v); }));
+        saveBtn = new android.widget.Button(activity);
+        saveBtn.setText("Save diagnostic report");
+        saveBtn.setEnabled(false);
+        saveBtn.setOnClickListener(b -> saveReport());
+        box.addView(saveBtn);
         status = new TextView(activity);
         status.setTextSize(12f);
         status.setText("Depth: off");
