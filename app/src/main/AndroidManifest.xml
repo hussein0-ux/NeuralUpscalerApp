@@ -27,5 +27,6 @@
             </intent-filter>
         </activity>
         <activity android:name=".NeuralLabActivity" android:exported="false" android:label="Neural Lab" />
+        <activity android:name=".BrowseActivity" android:exported="false" android:label="Browse" android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|uiMode" />
     </application>
 </manifest>

@@ -200,6 +200,13 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 }).start();
             });
 
+    private final ActivityResultLauncher<android.content.Intent> browseLauncher =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+                android.content.Intent data = result.getData();
+                if (result.getResultCode() != RESULT_OK || data == null) return;
+                String media = data.getStringExtra(BrowseActivity.EXTRA_MEDIA);
+                if (media != null) playCaptured(media, data.getStringExtra(BrowseActivity.EXTRA_PAGE), data.getStringExtra(BrowseActivity.EXTRA_COOKIE));
+            });
     private final ActivityResultLauncher<String> benchPicker =
             registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> {
                 if (uri == null) return;
@@ -1640,6 +1647,10 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                     prefs.edit().putString("urlHeaders:" + Uri.parse(u), h).apply();
                     openUri(Uri.parse(u), true, 0, UrlSniffer.parseHeaders(h));
                 })
+                .setNeutralButton("Browse", (d, w) -> {
+                    String u = UrlSniffer.normalise(input.getText().toString());
+                    openBrowser(u.isEmpty() ? "https://www.google.com" : u);
+                })
                 .setNegativeButton("Cancel", null)
                 .show();
     }
@@ -1772,7 +1783,12 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             if (media == null) {
                 hasMedia = false;
                 emptyState.setVisibility(View.VISIBLE);
-                Toast.makeText(this, (problem != null ? problem : "Cannot play this address.") + " The page showed no video address (it may be protected or need a login).", Toast.LENGTH_LONG).show();
+                new MaterialAlertDialogBuilder(this)
+                        .setTitle("No video found")
+                        .setMessage((problem != null ? problem : "Cannot play this address.") + " The hidden browser saw no video. Open the page yourself and press play?")
+                        .setPositiveButton("Browse the page", (d, w) -> openBrowser(url))
+                        .setNegativeButton("Cancel", null)
+                        .show();
                 return;
             }
             final MediaItem.Builder b = new MediaItem.Builder().setUri(media);
@@ -1781,6 +1797,29 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             titleText.setText(url);
             startPlayback(b.build(), play, startMs, headers);
         });
+    }
+
+    private void openBrowser(String url) {
+        browseLauncher.launch(new android.content.Intent(this, BrowseActivity.class).putExtra(BrowseActivity.EXTRA_START, url));
+    }
+
+    /** The visible browser found a video: play it the way the page would, with its address and cookies. */
+    private void playCaptured(String media, String page, String cookie) {
+        openToken++;   // cancels any open still in progress
+        hasMedia = true;
+        emptyState.setVisibility(View.GONE);
+        titleText.setText(page != null ? page : media);
+        final java.util.Map<String, String> headers = new java.util.LinkedHashMap<>();
+        if (page != null) {
+            headers.put("Referer", page);
+            final Uri p = Uri.parse(page);
+            if (p.getScheme() != null && p.getAuthority() != null) headers.put("Origin", p.getScheme() + "://" + p.getAuthority());
+        }
+        if (cookie != null && !cookie.isEmpty()) headers.put("Cookie", cookie);
+        final MediaItem.Builder b = new MediaItem.Builder().setUri(media);
+        final String mime = UrlSniffer.mimeFor(UrlSniffer.byUrl(media));
+        if (mime != null) b.setMimeType(mime);
+        startPlayback(b.build(), true, 0, headers);
     }
 
     /** Widevine: "https://host/stream.mpd#widevine=<licence URL, encoded>&lh=<Header:Value, encoded>". Returns false for ordinary addresses. */
