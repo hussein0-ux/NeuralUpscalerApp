@@ -1120,7 +1120,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     private void openUri(Uri uri, boolean play, long startMs, java.util.Map<String, String> headers) {
         if (YoutubeUrl.isYoutube(uri.toString())) { openYoutube(uri, play, startMs); return; }   // YOUTUBE-ENTRY
-        if (openDrm(uri, play, startMs)) return;   // DRM-ENTRY
+        if (openDrm(uri, play, startMs, headers)) return;   // DRM-ENTRY
         hasMedia = true;
         folderIdx = folderUris.indexOf(uri); // -1 when this video is not from the chosen folder, so Next / Previous stay off
         updateEpisodeButtons();
@@ -1784,7 +1784,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     }
 
     /** Widevine: "https://host/stream.mpd#widevine=<licence URL, encoded>&lh=<Header:Value, encoded>". Returns false for ordinary addresses. */
-    private boolean openDrm(Uri uri, boolean play, long startMs) {
+    private boolean openDrm(Uri uri, boolean play, long startMs, java.util.Map<String, String> headers) {
         final String frag = uri.getEncodedFragment();
         if (frag == null || !frag.contains("widevine=")) return false;
         String license = null;
@@ -1808,9 +1808,11 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .setLicenseUri(license).setLicenseRequestHeaders(licenseHeaders).setMultiSession(true).build();
         final MediaItem.Builder b = new MediaItem.Builder().setUri(stream).setDrmConfiguration(drm);
         final String lower = stream.toLowerCase(java.util.Locale.ROOT);
-        if (lower.contains(".m3u8")) b.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8);
+        final String known = UrlSniffer.mimeFor(UrlSniffer.byUrl(stream));   // also finds ?format=m3u8 and Smooth Streaming, which the checks below miss
+        if (known != null) b.setMimeType(known);
+        else if (lower.contains(".m3u8")) b.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8);
         else if (lower.contains(".mpd")) b.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_MPD);
-        startPlayback(b.build(), play, startMs, null);
+        startPlayback(b.build(), play, startMs, headers);   // the Referer / User-Agent lines from the dialog apply to protected streams too
         return true;
     }
 }
