@@ -1112,8 +1112,18 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     }
 
     private boolean handleIntent(Intent intent) {
-        if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
-            openUri(intent.getData(), true, 0);
+        if (intent == null) return false;
+        if (Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
+            // External players pass request headers (a Referer, say) as the "headers" extra: name, value, name, value ...
+            java.util.Map<String, String> headers = ExternalLink.headers(intent.getStringArrayExtra("headers"));
+            if (headers.isEmpty()) openUri(intent.getData(), true, 0);
+            else openUri(intent.getData(), true, 0, headers);
+            return true;
+        }
+        if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            String link = ExternalLink.firstUrl(intent.getStringExtra(Intent.EXTRA_TEXT));
+            if (link == null) Toast.makeText(this, "No web link in the shared text.", Toast.LENGTH_LONG).show();
+            else openUri(Uri.parse(link), true, 0);
             return true;
         }
         return false;
