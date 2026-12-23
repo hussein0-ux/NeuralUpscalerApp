@@ -1,0 +1,48 @@
+package com.neuralupscaler.app;
+
+import static org.junit.Assert.*;
+
+import org.junit.Test;
+
+public class OverlayGeometryTest {
+    @Test public void fullSizeIsTheScreen() {
+        assertArrayEquals(new int[]{3120, 1440}, OverlayGeometry.captureSize(3120, 1440, 100));
+    }
+
+    @Test public void scalesBothSidesAndKeepsTheAspect() {
+        assertArrayEquals(new int[]{1560, 720}, OverlayGeometry.captureSize(3120, 1440, 50));
+        assertArrayEquals(new int[]{2340, 1080}, OverlayGeometry.captureSize(3120, 1440, 75));
+    }
+
+    @Test public void sizesAreEvenBecauseVideoSurfacesNeedThat() {
+        int[] size = OverlayGeometry.captureSize(2341, 1081, 75);
+        assertEquals(0, size[0] % 2);
+        assertEquals(0, size[1] % 2);
+    }
+
+    @Test public void thePercentageIsKeptInASaneRange() {
+        assertArrayEquals(new int[]{3120, 1440}, OverlayGeometry.captureSize(3120, 1440, 400));
+        assertArrayEquals(new int[]{780, 360}, OverlayGeometry.captureSize(3120, 1440, 1));
+    }
+
+    @Test public void aTinyScreenStillGivesAUsableSize() {
+        int[] size = OverlayGeometry.captureSize(2, 2, 25);
+        assertTrue(size[0] >= 2 && size[1] >= 2);
+    }
+
+    @Test public void touchesPassThroughOnlyBelowTheAndroidLimit() {
+        // Android 12+ drops touches that pass through an overlay more opaque than 0.8
+        assertTrue(OverlayGeometry.PASS_THROUGH_ALPHA <= 0.8f);
+        assertTrue(OverlayGeometry.PASS_THROUGH_ALPHA > 0.5f);
+    }
+
+    @Test public void theStatusTextShowsFramePacingAndLag() {
+        assertEquals("frames 900 | median gap 16.7 ms\nlag 38.2 ms", OverlayGeometry.hud("frames 900 | median gap 16.7 ms", 38.24f));
+    }
+
+    @Test public void anImpossibleLagIsShownAsUnavailable() {
+        assertEquals("p\nlag n/a", OverlayGeometry.hud("p", 0f));
+        assertEquals("p\nlag n/a", OverlayGeometry.hud("p", -3f));
+        assertEquals("p\nlag n/a", OverlayGeometry.hud("p", 90000f));
+    }
+}

@@ -330,6 +330,14 @@
         android:layout_marginTop="12dp"
         android:text="Neural Lab (stills, real NPU test)" />
 
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/gameOverlayBtn"
+        style="?attr/materialButtonOutlinedStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="Game overlay (experimental)" />
+
     <TextView
         android:id="@+id/aboutText"
         android:layout_width="match_parent"

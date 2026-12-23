@@ -261,6 +261,8 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     // The quad flips v into a framebuffer; undoing it makes glReadPixels return the top row first.
     private static final String CAPTURE_FRAG = "#version 300 es\nprecision highp float;\nin highp vec4 in_TEXCOORD0;\nuniform highp sampler2D ps0;\nout vec4 outColor;\nvoid main() {\n  outColor = textureLod(ps0, vec2(in_TEXCOORD0.x, 1.0 - in_TEXCOORD0.y), 0.0);\n}";
 
+    /** Time from the screen being captured to this frame being drawn. Only meaningful for screen-capture input (the game overlay). */
+    public volatile float captureLagMs;
     private int oesTex;
     private int progOes, progCubic, progGsr;
     private int fbo, fboTex, fboW, fboH;
@@ -609,6 +611,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 surfaceTexture.updateTexImage();
                 surfaceTexture.getTransformMatrix(texMat);
                 tsNs = surfaceTexture.getTimestamp();
+                captureLagMs = tsNs > 0 ? (System.nanoTime() - tsNs) / 1e6f : 0f;
                 hasFrame = true;
                 newFrame = true;
                 diagNew = true;

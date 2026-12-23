@@ -200,6 +200,19 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 }).start();
             });
 
+    private int overlayScalePct = 100;
+    private final ActivityResultLauncher<android.content.Intent> projectionLauncher =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (result.getResultCode() != RESULT_OK || result.getData() == null) {
+                    Toast.makeText(this, "Screen capture was not allowed.", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                startForegroundService(new android.content.Intent(this, OverlayService.class)
+                        .putExtra(OverlayService.EXTRA_CODE, result.getResultCode())
+                        .putExtra(OverlayService.EXTRA_DATA, result.getData())
+                        .putExtra(OverlayService.EXTRA_SCALE, overlayScalePct));
+                moveTaskToBack(true);
+            });
     private final ActivityResultLauncher<android.content.Intent> browseLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
                 android.content.Intent data = result.getData();
@@ -584,6 +597,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         fsBtn.setOnClickListener(v -> toggleFullscreen());
         settingsBtn.setOnClickListener(v -> showSettingsSheet());
         settingsScroll.findViewById(R.id.neuralLabBtn).setOnClickListener(v -> startActivity(new Intent(this, NeuralLabActivity.class)));
+        settingsScroll.findViewById(R.id.gameOverlayBtn).setOnClickListener(v -> startGameOverlay());
         findViewById(R.id.emptyOpen).setOnClickListener(v -> pick("video/*", REQ_VIDEO));
         findViewById(R.id.emptySample).setOnClickListener(v -> openUri(Uri.parse(SAMPLE_URL), true, 0));
 
@@ -1807,6 +1821,29 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             titleText.setText(url);
             startPlayback(b.build(), play, startMs, headers);
         });
+    }
+
+    /** Experimental: draw the upscaled picture of another app (a game) over it. */
+    private void startGameOverlay() {
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Allow \"Display over other apps\" for this app, then tap Game overlay again.", Toast.LENGTH_LONG).show();
+            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 41);   // so the Stop button is visible
+        }
+        final int[] percents = {100, 75, 50};
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Capture size (match the game's render scale)")
+                .setItems(new String[]{"100% (game draws at full resolution)", "75%", "50%"}, (d, which) -> {
+                    overlayScalePct = percents[which];
+                    Toast.makeText(this, "Start the game first. When asked, share ONE app (the game), not the whole screen.", Toast.LENGTH_LONG).show();
+                    projectionLauncher.launch(getSystemService(android.media.projection.MediaProjectionManager.class).createScreenCaptureIntent());
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private void openBrowser(String url) {
