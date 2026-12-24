@@ -403,6 +403,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        CrashReporter.install(this);
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
         if (Build.VERSION.SDK_INT >= 28) {
@@ -412,6 +413,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         }
         setContentView(R.layout.activity_main);
         bindViews();
+        CrashReporter.showLast(this, prefs);
         loadSettings();
         glView.setEGLContextClientVersion(3);
         renderer = new UpscaleRenderer(this, glView, this);
