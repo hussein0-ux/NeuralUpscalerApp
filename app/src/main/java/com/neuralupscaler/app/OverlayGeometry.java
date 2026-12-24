@@ -1,0 +1,28 @@
+package com.neuralupscaler.app;
+
+import java.util.Locale;
+
+/** Sizes and status text for the game overlay. Free of Android so it can be unit tested. */
+public final class OverlayGeometry {
+    private OverlayGeometry() {}
+
+    /**
+     * Window opacity of the overlay. Android 12 and newer drop touches that pass through an overlay from another app
+     * when its opacity is above 0.8, which would make the game underneath untouchable.
+     */
+    public static final float PASS_THROUGH_ALPHA = 0.8f;
+
+    /** Capture size as a percentage of the screen, rounded down to even numbers. Returns {width, height}. */
+    public static int[] captureSize(int screenW, int screenH, int percent) {
+        int pct = Math.max(25, Math.min(100, percent));
+        return new int[]{even(screenW * pct / 100), even(screenH * pct / 100)};
+    }
+
+    private static int even(int value) { return Math.max(2, value & ~1); }
+
+    /** Two lines for the on-screen status: the frame pacing summary and the capture-to-draw delay. */
+    public static String hud(String pacing, float lagMs) {
+        String lag = lagMs > 0f && lagMs < 5000f ? String.format(Locale.US, "lag %.1f ms", lagMs) : "lag n/a";
+        return pacing + "\n" + lag;
+    }
+}

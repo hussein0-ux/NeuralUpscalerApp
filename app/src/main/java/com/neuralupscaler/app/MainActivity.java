@@ -79,10 +79,11 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private static final String[] RES_NAMES = {"Screen", "1080p", "1440p", "4K", "8K"};
     private static final float[] SPEEDS = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
     private static final String[] ASPECTS = {"Fit", "Fill", "Stretch"};
-    private static final String[] MODE_NAMES = {"Off (bilinear)", "Bicubic", "Snapdragon GSR", "Custom TFLite"};
+    private static final String[] MODE_NAMES = {"Off (bilinear)", "Bicubic", "Snapdragon GSR", "Custom TFLite", "ArtCNN shader", "Anime4K shader"};
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private DefaultHttpDataSource.Factory httpFactory;
+    private final List<MaterialButton> shaderButtons = new ArrayList<>();
     private int openToken;   // a newer open cancels the result of an older, slower probe
     private SharedPreferences prefs;
     private ParallaxController parallax;
@@ -200,6 +201,26 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 }).start();
             });
 
+    private int overlayScalePct = 100;
+    private final ActivityResultLauncher<android.content.Intent> projectionLauncher =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (result.getResultCode() != RESULT_OK || result.getData() == null) {
+                    Toast.makeText(this, "Screen capture was not allowed.", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                startForegroundService(new android.content.Intent(this, OverlayService.class)
+                        .putExtra(OverlayService.EXTRA_CODE, result.getResultCode())
+                        .putExtra(OverlayService.EXTRA_DATA, result.getData())
+                        .putExtra(OverlayService.EXTRA_SCALE, overlayScalePct));
+                moveTaskToBack(true);
+            });
+    private final ActivityResultLauncher<android.content.Intent> browseLauncher =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+                android.content.Intent data = result.getData();
+                if (result.getResultCode() != RESULT_OK || data == null) return;
+                String media = data.getStringExtra(BrowseActivity.EXTRA_MEDIA);
+                if (media != null) playCaptured(media, data.getStringExtra(BrowseActivity.EXTRA_PAGE), data.getStringExtra(BrowseActivity.EXTRA_COOKIE));
+            });
     private final ActivityResultLauncher<String> benchPicker =
             registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> {
                 if (uri == null) return;
@@ -311,6 +332,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 syncSettingsUi();
                 Toast.makeText(MainActivity.this, why, Toast.LENGTH_LONG).show();
             }
+            String shaderWhy = renderer.takeShaderProblem();   // the choice is kept; GSR draws until it is tapped again
+            if (shaderWhy != null) Toast.makeText(MainActivity.this, shaderWhy, Toast.LENGTH_LONG).show();
             handler.postDelayed(this, 250);
         }
     };
@@ -577,6 +600,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         fsBtn.setOnClickListener(v -> toggleFullscreen());
         settingsBtn.setOnClickListener(v -> showSettingsSheet());
         settingsScroll.findViewById(R.id.neuralLabBtn).setOnClickListener(v -> startActivity(new Intent(this, NeuralLabActivity.class)));
+        settingsScroll.findViewById(R.id.gameOverlayBtn).setOnClickListener(v -> startGameOverlay());
         findViewById(R.id.emptyOpen).setOnClickListener(v -> pick("video/*", REQ_VIDEO));
         findViewById(R.id.emptySample).setOnClickListener(v -> openUri(Uri.parse(SAMPLE_URL), true, 0));
 
@@ -664,9 +688,11 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             modeIndex = idx;
             renderer.setMode(modeIndex);
             saveSettings();
+            syncSettingsUi();
         });
         
         ViewGroup settingsContent = (ViewGroup) algoGroup.getParent();
+        addShaderButtons(settingsContent, settingsContent.indexOfChild(algoGroup) + 1);
         MaterialButton tfliteBtn = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
         tfliteBtn.setText("Load custom model for video (.tflite / .onnx / AI Hub .zip)");
         tfliteBtn.setOnClickListener(v -> videoModelPicker.launch("*/*"));
@@ -987,9 +1013,34 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         ensureFaces();
     }
 
+    /** The two bundled mpv shader presets, as a row under the built-in scalers. */
+    private void addShaderButtons(ViewGroup parent, int at) {
+        TextView label = new TextView(this);
+        label.setText("Neural shaders (GPU)");
+        parent.addView(label, at);
+        final String[] names = {"ArtCNN: live action", "Anime4K: animation"};
+        final int[] modes = {UpscaleRenderer.MODE_ARTCNN, UpscaleRenderer.MODE_ANIME4K};
+        for (int i = 0; i < names.length; i++) {
+            final int mode = modes[i];
+            MaterialButton b = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+            b.setText(names[i]);
+            b.setOnClickListener(v -> {
+                modeIndex = mode;
+                renderer.setMode(modeIndex);
+                saveSettings();
+                syncSettingsUi();
+                Toast.makeText(this, MODE_NAMES[mode] + " on" + (interpOn ? " (turn interpolation off to see it)" : ""), Toast.LENGTH_SHORT).show();
+            });
+            parent.addView(b, at + 1 + i);
+            shaderButtons.add(b);
+        }
+    }
+
     private void syncSettingsUi() {
         syncing = true;
-        if (modeIndex == UpscaleRenderer.MODE_NEURAL) {
+        for (int i = 0; i < shaderButtons.size(); i++)   // the chosen preset is shown filled in
+            shaderButtons.get(i).setAlpha(modeIndex == UpscaleRenderer.MODE_ARTCNN + i ? 1f : 0.55f);
+        if (modeIndex >= UpscaleRenderer.MODE_NEURAL) {
             algoGroup.clearChecked();
         } else {
             int algoId = modeIndex == UpscaleRenderer.MODE_BILINEAR ? R.id.algoOff : modeIndex == UpscaleRenderer.MODE_BICUBIC ? R.id.algoCubic : R.id.algoGsr;
@@ -1105,19 +1156,32 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     }
 
     private boolean handleIntent(Intent intent) {
-        if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
-            openUri(intent.getData(), true, 0);
+        if (intent == null) return false;
+        if (Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
+            // External players pass request headers (a Referer, say) as the "headers" extra: name, value, name, value ...
+            java.util.Map<String, String> headers = ExternalLink.headers(intent.getStringArrayExtra("headers"));
+            if (headers.isEmpty()) openUri(intent.getData(), true, 0);
+            else openUri(intent.getData(), true, 0, headers);
+            return true;
+        }
+        if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            String link = ExternalLink.firstUrl(intent.getStringExtra(Intent.EXTRA_TEXT));
+            if (link == null) Toast.makeText(this, "No web link in the shared text.", Toast.LENGTH_LONG).show();
+            else openUri(Uri.parse(link), true, 0);
             return true;
         }
         return false;
     }
 
     private void openUri(Uri uri, boolean play, long startMs) {
+        if (YoutubeUrl.isYoutube(uri.toString())) { openYoutube(uri, play, startMs); return; }
         String saved = prefs.getString("urlHeaders:" + uri, null);
         openUri(uri, play, startMs, UrlSniffer.parseHeaders(saved));
     }
 
     private void openUri(Uri uri, boolean play, long startMs, java.util.Map<String, String> headers) {
+        if (YoutubeUrl.isYoutube(uri.toString())) { openYoutube(uri, play, startMs); return; }   // YOUTUBE-ENTRY
+        if (openDrm(uri, play, startMs, headers)) return;   // DRM-ENTRY
         hasMedia = true;
         folderIdx = folderUris.indexOf(uri); // -1 when this video is not from the chosen folder, so Next / Previous stay off
         updateEpisodeButtons();
@@ -1139,6 +1203,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             final UrlProbe.Result r = UrlProbe.probe(url, hdr, 10000);
             runOnUiThread(() -> {
                 if (token != openToken || isFinishing()) return;
+                if (r.blocksPlayback() && url.regionMatches(true, 0, "http", 0, 4)) { sniffInWebView(url, r.problem, play, startMs, token); return; }   // WEB-SNIFF
                 if (r.blocksPlayback()) {
                     hasMedia = false;
                     emptyState.setVisibility(View.VISIBLE);
@@ -1148,7 +1213,15 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 MediaItem.Builder b = new MediaItem.Builder().setUri(r.finalUrl != null ? r.finalUrl : url);
                 String mime = UrlSniffer.mimeFor(r.kind);
                 if (mime != null) b.setMimeType(mime);
-                startPlayback(b.build(), play, startMs, hdr);
+                java.util.Map<String, String> use = new java.util.LinkedHashMap<>();
+                if (hdr != null) use.putAll(hdr);
+                if (r.pageUrl != null) {   // the video was found inside a web page: the player must ask the way the page did
+                    boolean has = false;
+                    for (String k : use.keySet()) if (k.equalsIgnoreCase("Referer")) has = true;
+                    if (!has) use.put("Referer", r.pageUrl);
+                    Toast.makeText(this, "Found the video inside that page", Toast.LENGTH_SHORT).show();
+                }
+                startPlayback(b.build(), play, startMs, use);
             });
         }, "url-probe").start();
     }
@@ -1628,6 +1701,10 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                     prefs.edit().putString("urlHeaders:" + Uri.parse(u), h).apply();
                     openUri(Uri.parse(u), true, 0, UrlSniffer.parseHeaders(h));
                 })
+                .setNeutralButton("Browse", (d, w) -> {
+                    String u = UrlSniffer.normalise(input.getText().toString());
+                    openBrowser(u.isEmpty() ? "https://www.google.com" : u);
+                })
                 .setNegativeButton("Cancel", null)
                 .show();
     }
@@ -1714,5 +1791,144 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         player.prepare();
         player.setPlayWhenReady(pw);
         Toast.makeText(this, "Loaded " + name, Toast.LENGTH_SHORT).show();
+    }
+
+    private void openYoutube(Uri link, boolean play, long startMs) {
+        hasMedia = true;
+        emptyState.setVisibility(View.GONE);
+        titleText.setText("YouTube: finding the stream...");
+        new Thread(() -> {
+            try {
+                final YoutubeResolver.Streams s = YoutubeResolver.resolve(link.toString());
+                runOnUiThread(() -> playYoutube(s, play, startMs, s.video != null && s.audio != null));
+            } catch (Exception e) {
+                runOnUiThread(() -> titleText.setText("YouTube failed: " + e.getMessage()));
+            }
+        }).start();
+    }
+
+    private void playYoutube(YoutubeResolver.Streams s, boolean play, long startMs, boolean merged) {
+        titleText.setText(s.title);
+        final androidx.media3.datasource.DefaultHttpDataSource.Factory http = new androidx.media3.datasource.DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true);
+        final androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory f = new androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(http);
+        final androidx.media3.exoplayer.source.MediaSource src = merged
+                ? new androidx.media3.exoplayer.source.MergingMediaSource(f.createMediaSource(MediaItem.fromUri(s.video)), f.createMediaSource(MediaItem.fromUri(s.audio)))
+                : f.createMediaSource(MediaItem.fromUri(s.muxed != null ? s.muxed : s.video));
+        player.setMediaSource(src, startMs);
+        player.prepare();
+        player.setPlayWhenReady(play);
+        showControls();
+        if (merged && s.muxed != null) {   // separate streams can be refused; fall back once to the single-file stream
+            player.addListener(new androidx.media3.common.Player.Listener() {
+                @Override public void onPlayerError(androidx.media3.common.PlaybackException error) {
+                    player.removeListener(this);
+                    playYoutube(s, true, player.getCurrentPosition(), false);
+                }
+            });
+        }
+    }
+
+    /** The address is a page the probe could not play: open it in a hidden browser and use the video it requests. */
+    private void sniffInWebView(String url, String problem, boolean play, long startMs, int token) {
+        Toast.makeText(this, "Reading the page like a browser...", Toast.LENGTH_SHORT).show();
+        WebSniffer.sniff(this, url, 25000, (media, headers) -> {
+            if (token != openToken || isFinishing()) return;
+            if (media == null) {
+                hasMedia = false;
+                emptyState.setVisibility(View.VISIBLE);
+                new MaterialAlertDialogBuilder(this)
+                        .setTitle("No video found")
+                        .setMessage((problem != null ? problem : "Cannot play this address.") + " The hidden browser saw no video. Open the page yourself and press play?")
+                        .setPositiveButton("Browse the page", (d, w) -> openBrowser(url))
+                        .setNegativeButton("Cancel", null)
+                        .show();
+                return;
+            }
+            final MediaItem.Builder b = new MediaItem.Builder().setUri(media);
+            if (media.toLowerCase(java.util.Locale.ROOT).contains(".m3u8")) b.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8);
+            else if (media.toLowerCase(java.util.Locale.ROOT).contains(".mpd")) b.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_MPD);
+            titleText.setText(url);
+            startPlayback(b.build(), play, startMs, headers);
+        });
+    }
+
+    /** Experimental: draw the upscaled picture of another app (a game) over it. */
+    private void startGameOverlay() {
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Allow \"Display over other apps\" for this app, then tap Game overlay again.", Toast.LENGTH_LONG).show();
+            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 41);   // so the Stop button is visible
+        }
+        final int[] percents = {100, 75, 50};
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Capture size (match the game's render scale)")
+                .setItems(new String[]{"100% (game draws at full resolution)", "75%", "50%"}, (d, which) -> {
+                    overlayScalePct = percents[which];
+                    Toast.makeText(this, "Start the game first. When asked, share ONE app (the game), not the whole screen.", Toast.LENGTH_LONG).show();
+                    projectionLauncher.launch(getSystemService(android.media.projection.MediaProjectionManager.class).createScreenCaptureIntent());
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void openBrowser(String url) {
+        browseLauncher.launch(new android.content.Intent(this, BrowseActivity.class).putExtra(BrowseActivity.EXTRA_START, url));
+    }
+
+    /** The visible browser found a video: play it the way the page would, with its address and cookies. */
+    private void playCaptured(String media, String page, String cookie) {
+        openToken++;   // cancels any open still in progress
+        hasMedia = true;
+        emptyState.setVisibility(View.GONE);
+        titleText.setText(page != null ? page : media);
+        final java.util.Map<String, String> headers = new java.util.LinkedHashMap<>();
+        if (page != null) {
+            headers.put("Referer", page);
+            final Uri p = Uri.parse(page);
+            if (p.getScheme() != null && p.getAuthority() != null) headers.put("Origin", p.getScheme() + "://" + p.getAuthority());
+        }
+        if (cookie != null && !cookie.isEmpty()) headers.put("Cookie", cookie);
+        final MediaItem.Builder b = new MediaItem.Builder().setUri(media);
+        final String mime = UrlSniffer.mimeFor(UrlSniffer.byUrl(media));
+        if (mime != null) b.setMimeType(mime);
+        startPlayback(b.build(), true, 0, headers);
+    }
+
+    /** Widevine: "https://host/stream.mpd#widevine=<licence URL, encoded>&lh=<Header:Value, encoded>". Returns false for ordinary addresses. */
+    private boolean openDrm(Uri uri, boolean play, long startMs, java.util.Map<String, String> headers) {
+        final String frag = uri.getEncodedFragment();
+        if (frag == null || !frag.contains("widevine=")) return false;
+        String license = null;
+        final java.util.Map<String, String> licenseHeaders = new java.util.LinkedHashMap<>();
+        for (String part : frag.split("&")) {
+            final int eq = part.indexOf('=');
+            if (eq < 0) continue;
+            final String key = part.substring(0, eq), value = Uri.decode(part.substring(eq + 1));
+            if (key.equals("widevine")) license = value;
+            else if (key.equals("lh")) {
+                final int colon = value.indexOf(':');
+                if (colon > 0) licenseHeaders.put(value.substring(0, colon).trim(), value.substring(colon + 1).trim());
+            }
+        }
+        if (license == null || license.isEmpty()) return false;
+        final String stream = uri.buildUpon().fragment(null).build().toString();
+        hasMedia = true;
+        emptyState.setVisibility(View.GONE);
+        titleText.setText(stream);
+        final MediaItem.DrmConfiguration drm = new MediaItem.DrmConfiguration.Builder(C.WIDEVINE_UUID)
+                .setLicenseUri(license).setLicenseRequestHeaders(licenseHeaders).setMultiSession(true).build();
+        final MediaItem.Builder b = new MediaItem.Builder().setUri(stream).setDrmConfiguration(drm);
+        final String lower = stream.toLowerCase(java.util.Locale.ROOT);
+        final String known = UrlSniffer.mimeFor(UrlSniffer.byUrl(stream));   // also finds ?format=m3u8 and Smooth Streaming, which the checks below miss
+        if (known != null) b.setMimeType(known);
+        else if (lower.contains(".m3u8")) b.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8);
+        else if (lower.contains(".mpd")) b.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_MPD);
+        startPlayback(b.build(), play, startMs, headers);   // the Referer / User-Agent lines from the dialog apply to protected streams too
+        return true;
     }
 }

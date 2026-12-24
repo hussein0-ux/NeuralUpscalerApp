@@ -174,4 +174,39 @@ public final class UrlSniffer {
         }
         return out;
     }
+
+    // ---- video links hidden inside a web page -------------------------------------------------
+
+    private static final Pattern OG_VIDEO = Pattern.compile(
+            "<meta[^>]+(?:og:video(?::url|:secure_url)?|twitter:player:stream)[\"'][^>]*content=[\"']([^\"']+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern VIDEO_TAG = Pattern.compile(
+            "<(?:video|source)\\b[^>]*\\bsrc=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ANY_MEDIA = Pattern.compile(
+            "[\"'(\\s=]((?:https?:)?//[^\"'\\s<>\\\\)]+?\\.(?:m3u8|mpd|mp4|webm|mkv|mov|m4v|flv|ts)(?:\\?[^\"'\\s<>\\\\)]*)?)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern RELATIVE_MEDIA = Pattern.compile(
+            "[\"']([^\"'\\s<>]+?\\.(?:m3u8|mpd|mp4|webm|mkv|mov|m4v|flv)(?:\\?[^\"'\\s<>]*)?)[\"']", Pattern.CASE_INSENSITIVE);
+
+    /** Absolute media addresses found in page source: og:video first, then video tags, then any .mp4/.m3u8/.mpd-looking string. */
+    public static java.util.List<String> findMediaLinks(String html, String pageUrl) {
+        java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
+        if (html == null || html.isEmpty()) return new java.util.ArrayList<>();
+        String h = html.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/")
+                .replace("\\u0026", "&").replace("&amp;", "&");
+        java.net.URL base;
+        try { base = new java.net.URL(pageUrl); } catch (Exception e) { base = null; }
+        for (Pattern p : new Pattern[]{OG_VIDEO, VIDEO_TAG, ANY_MEDIA, RELATIVE_MEDIA}) {
+            java.util.regex.Matcher m = p.matcher(h);
+            while (m.find()) {
+                String raw = m.group(1).trim();
+                String low = raw.toLowerCase(Locale.ROOT);
+                if (raw.isEmpty() || low.startsWith("data:") || low.startsWith("javascript:") || low.startsWith("blob:")) continue;
+                try {
+                    String abs = base != null ? new java.net.URL(base, raw).toString() : raw;
+                    if (isNetwork(abs) || byUrl(abs) == Kind.RTSP) out.add(abs);
+                } catch (Exception ignored) { }
+            }
+        }
+        return new java.util.ArrayList<>(out);
+    }
 }

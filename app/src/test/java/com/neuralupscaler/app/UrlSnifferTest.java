@@ -197,4 +197,39 @@ public class UrlSnifferTest {
         assertEquals("content://x/1", UrlSniffer.normalise("content://x/1"));
         assertEquals("https://a.com/my video.mp4".replace(" ", "%20"), UrlSniffer.normalise("https://a.com/my video.mp4"));
     }
+
+    // ---- links hidden in a web page -----------------------------------------------------------
+    @Test public void findsVideoTagAndSourceTag() {
+        String html = "<html><body><video src=\"/a/clip.mp4\"><source src='v2.webm' type='video/webm'></video></body></html>";
+        java.util.List<String> l = UrlSniffer.findMediaLinks(html, "https://s.com/dir/page.html");
+        assertEquals("https://s.com/a/clip.mp4", l.get(0));
+        assertTrue(l.contains("https://s.com/dir/v2.webm"));
+    }
+
+    @Test public void findsOgVideoFirst() {
+        String html = "<meta property=\"og:video:url\" content=\"https://cdn.s.com/o.mp4?x=1&amp;y=2\">"
+                + "<a href=\"https://s.com/other.mp4\">x</a>";
+        java.util.List<String> l = UrlSniffer.findMediaLinks(html, "https://s.com/p");
+        assertEquals("https://cdn.s.com/o.mp4?x=1&y=2", l.get(0));
+    }
+
+    @Test public void findsEscapedJsonUrls() {
+        String html = "<script>var cfg={\"file\":\"https:\\/\\/cdn.s.com\\/hls\\/master.m3u8?t=9\",\"x\":1}</script>";
+        java.util.List<String> l = UrlSniffer.findMediaLinks(html, "https://s.com/p");
+        assertEquals("https://cdn.s.com/hls/master.m3u8?t=9", l.get(0));
+    }
+
+    @Test public void findsManifestsAndDedupes() {
+        String html = "x https://a.com/m.mpd y https://a.com/m.mpd z \"//b.com/s.m3u8\"";
+        java.util.List<String> l = UrlSniffer.findMediaLinks(html, "https://s.com/p");
+        assertEquals(2, l.size());
+        assertTrue(l.contains("https://a.com/m.mpd"));
+        assertTrue(l.contains("https://b.com/s.m3u8"));
+    }
+
+    @Test public void ignoresImagesAndScripts() {
+        String html = "<img src=\"a.jpg\"><script src=\"/x.js\"></script><a href=\"/page2\">n</a>";
+        assertTrue(UrlSniffer.findMediaLinks(html, "https://s.com/p").isEmpty());
+        assertTrue(UrlSniffer.findMediaLinks(null, "https://s.com/p").isEmpty());
+    }
 }
