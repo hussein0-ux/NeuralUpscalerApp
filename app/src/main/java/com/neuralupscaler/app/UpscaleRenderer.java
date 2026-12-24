@@ -419,6 +419,15 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     private static float clamp01(float v) { return Math.max(0f, Math.min(1f, v)); }
     public void setSourceSize(int w, int h) { srcW = w; srcH = h; view.requestRender(); }
+    private volatile int bufferW, bufferH;
+    public volatile int framesIn, framesDrawn;
+    /** For screen capture: unlike a video decoder, a virtual display does not size the buffers it writes into. */
+    public void setCaptureSize(int w, int h) {
+        bufferW = w; bufferH = h;
+        final SurfaceTexture st = surfaceTexture;
+        if (st != null) st.setDefaultBufferSize(w, h);
+        setSourceSize(w, h);
+    }
     public int getOutW() { return outW; }
     public int getOutH() { return outH; }
     public float getFps() { return fps; }
@@ -525,6 +534,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
         surfaceTexture = new SurfaceTexture(oesTex);
         surfaceTexture.setOnFrameAvailableListener(this);
+        if (bufferW > 0) surfaceTexture.setDefaultBufferSize(bufferW, bufferH);
         surface = new Surface(surfaceTexture);
         callback.onSurfaceReady(surface);
     }
@@ -537,6 +547,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     @Override
     public void onFrameAvailable(SurfaceTexture st) {
+        framesIn++;
         frameAvailable.set(true);
         view.requestRender();
     }
@@ -622,6 +633,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 hasFrame = true;
                 newFrame = true;
                 diagNew = true;
+                framesDrawn++;
             } catch (RuntimeException e) {
                 Log.w(TAG, "updateTexImage failed", e);
             }

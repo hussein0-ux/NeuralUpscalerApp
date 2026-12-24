@@ -20,6 +20,12 @@ public final class OverlayGeometry {
 
     private static int even(int value) { return Math.max(2, value & ~1); }
 
+    /** Where captured frames stop: none arriving, or arriving but not drawn. */
+    public static String status(int framesIn, int framesDrawn, int w, int h, boolean capturing, boolean appVisible) {
+        return "in " + framesIn + " drawn " + framesDrawn + " | " + w + "x" + h
+                + " | capture " + (capturing ? "on" : "starting") + " | app " + (appVisible ? "visible" : "hidden");
+    }
+
     /** Two lines for the on-screen status: the frame pacing summary and the capture-to-draw delay. */
     public static String hud(String pacing, float lagMs) {
         String lag = lagMs > 0f && lagMs < 5000f ? String.format(Locale.US, "lag %.1f ms", lagMs) : "lag n/a";

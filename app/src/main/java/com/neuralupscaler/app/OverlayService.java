@@ -54,7 +54,8 @@ public final class OverlayService extends Service implements UpscaleRenderer.Cal
         @Override public void run() {
             if (renderer != null && hud != null) {
                 String pacing = renderer.diagReport("").split("\n")[0];
-                hud.setText(OverlayGeometry.hud(pacing, renderer.captureLagMs));
+                hud.setText(OverlayGeometry.hud(pacing, renderer.captureLagMs) + "\n" + OverlayGeometry.status(
+                        renderer.framesIn, renderer.framesDrawn, captureW, captureH, display != null, capturedAppVisible));
             }
             main.postDelayed(this, HUD_INTERVAL_MS);
         }
@@ -98,7 +99,7 @@ public final class OverlayService extends Service implements UpscaleRenderer.Cal
         glView.setEGLContextClientVersion(3);
         renderer = new UpscaleRenderer(this, glView, this);
         glView.setRenderer(renderer);   // first: the setters below ask for a render, which needs the GL thread
-        renderer.setSourceSize(captureW, captureH);
+        renderer.setCaptureSize(captureW, captureH);
         renderer.setMode(UpscaleRenderer.MODE_GSR);
         renderer.setSharpness(getSharedPreferences("settings", MODE_PRIVATE).getInt("sharp", 80) / 100f);
         glView.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
@@ -153,7 +154,7 @@ public final class OverlayService extends Service implements UpscaleRenderer.Cal
         if (display == null || windowManager == null) return;
         updateCaptureSize();
         display.resize(captureW, captureH, dpi);
-        renderer.setSourceSize(captureW, captureH);
+        renderer.setCaptureSize(captureW, captureH);
     }
 
     private void applyVisibility() {

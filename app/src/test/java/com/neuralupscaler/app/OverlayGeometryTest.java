@@ -45,4 +45,11 @@ public class OverlayGeometryTest {
         assertEquals("p\nlag n/a", OverlayGeometry.hud("p", -3f));
         assertEquals("p\nlag n/a", OverlayGeometry.hud("p", 90000f));
     }
+
+    @Test public void statusSaysWhereFramesStop() {
+        assertEquals("in 0 drawn 0 | 1440x3120 | capture starting | app visible",
+                OverlayGeometry.status(0, 0, 1440, 3120, false, true));
+        assertEquals("in 7 drawn 3 | 720x1560 | capture on | app hidden",
+                OverlayGeometry.status(7, 3, 720, 1560, true, false));
+    }
 }
