@@ -273,7 +273,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                             model = OnnxSize.withInputSize(readAssetBytes("models/ArtCNN_C4F16_rgb.onnx"), size[0], size[1], 2);
                         }
                         engine = new SrEngine(this, model, true);
-                        final String verdict = engine.realtimeVerdict(w, h, dw, dh, fps);
+                        String slow = engine.realtimeVerdict(w, h, dw, dh, fps);
+                        if (slow != null) slow += engine.whereTimeGoes();   // before close(): needs the loaded model
+                        final String verdict = slow;
                         if (verdict != null) {
                             engine.close();
                             runOnUiThread(() -> {

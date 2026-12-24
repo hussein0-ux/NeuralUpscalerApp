@@ -63,20 +63,50 @@ class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean
         }
     }
 
+    private lateinit var cacheDir: java.io.File
+    private var npuUsed = false
+
+    private fun qnnOptions() = OrtSession.SessionOptions().apply {
+        addQnn(mapOf(
+            "backend_path" to "libQnnHtp.so",
+            "htp_performance_mode" to "high_performance",
+            "enable_htp_fp16_precision" to "1",
+        ))
+    }
+
+    /** Runs a second, profiled session a few times and says where the time goes (NPU or CPU, per operator). */
+    fun profile(): String = try {
+        val opts = if (npuUsed) qnnOptions() else OrtSession.SessionOptions()
+        opts.enableProfiling(java.io.File(cacheDir, "ort_profile").absolutePath)
+        openSession(opts).use { s ->
+            val zeros = ByteBuffer.allocateDirect(inElems * (if (u8) 1 else if (fp16) 2 else 4)).order(ByteOrder.nativeOrder())
+            val type = if (u8) OnnxJavaType.UINT8 else if (fp16) OnnxJavaType.FLOAT16 else OnnxJavaType.FLOAT
+            val runs = 3
+            repeat(runs) {
+                zeros.rewind()
+                val tensor = if (type == OnnxJavaType.FLOAT) OnnxTensor.createTensor(env, zeros.asFloatBuffer(), inShape)
+                    else OnnxTensor.createTensor(env, zeros, inShape, type)
+                tensor.use { t -> s.run(mapOf(inputName to t)).close() }
+            }
+            val file = java.io.File(s.endProfiling())
+            val text = file.readText()
+            file.delete()
+            ProfileSummary.of(text, runs)
+        }
+    } catch (t: Throwable) {
+        "Profiling failed: ${t.message}"
+    }
+
     init {
+        cacheDir = ctx.cacheDir
         var used = "CPU (ONNX Runtime)"
         var opened: OrtSession? = null
         if (useNpu) {
             try {
                 // The Hexagon skel libraries are looked up through this path, and it is read once when the QNN library loads.
                 Os.setenv("ADSP_LIBRARY_PATH", ctx.applicationInfo.nativeLibraryDir, true)
-                val opts = OrtSession.SessionOptions()
-                opts.addQnn(mapOf(
-                    "backend_path" to "libQnnHtp.so",
-                    "htp_performance_mode" to "high_performance",
-                    "enable_htp_fp16_precision" to "1",
-                ))
-                opened = openSession(opts)
+                opened = openSession(qnnOptions())
+                npuUsed = true
                 used = "NPU (ONNX Runtime/QNN, CPU for unsupported ops)"
             } catch (t: Throwable) {
                 used = "CPU (ONNX Runtime; QNN failed: ${t.javaClass.simpleName})"
