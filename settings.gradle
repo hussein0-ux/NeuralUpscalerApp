@@ -1,6 +1,8 @@
 pluginManagement {
     repositories {
         google()
+        // Google's copy of Maven Central, tried first: Central rate-limits shared CI machines (HTTP 429)
+        maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }
         mavenCentral()
         gradlePluginPortal()
     }
@@ -9,6 +11,8 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
+        // Google's copy of Maven Central, tried first: Central rate-limits shared CI machines (HTTP 429)
+        maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }
         mavenCentral()
         maven { url "https://jitpack.io" }
     }
