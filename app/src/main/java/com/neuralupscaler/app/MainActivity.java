@@ -79,10 +79,11 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private static final String[] RES_NAMES = {"Screen", "1080p", "1440p", "4K", "8K"};
     private static final float[] SPEEDS = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
     private static final String[] ASPECTS = {"Fit", "Fill", "Stretch"};
-    private static final String[] MODE_NAMES = {"Off (bilinear)", "Bicubic", "Snapdragon GSR", "Custom TFLite"};
+    private static final String[] MODE_NAMES = {"Off (bilinear)", "Bicubic", "Snapdragon GSR", "Custom TFLite", "ArtCNN shader", "Anime4K shader"};
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private DefaultHttpDataSource.Factory httpFactory;
+    private final List<MaterialButton> shaderButtons = new ArrayList<>();
     private int openToken;   // a newer open cancels the result of an older, slower probe
     private SharedPreferences prefs;
     private ParallaxController parallax;
@@ -331,6 +332,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 syncSettingsUi();
                 Toast.makeText(MainActivity.this, why, Toast.LENGTH_LONG).show();
             }
+            String shaderWhy = renderer.takeShaderProblem();   // the choice is kept; GSR draws until it is tapped again
+            if (shaderWhy != null) Toast.makeText(MainActivity.this, shaderWhy, Toast.LENGTH_LONG).show();
             handler.postDelayed(this, 250);
         }
     };
@@ -685,9 +688,11 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             modeIndex = idx;
             renderer.setMode(modeIndex);
             saveSettings();
+            syncSettingsUi();
         });
         
         ViewGroup settingsContent = (ViewGroup) algoGroup.getParent();
+        addShaderButtons(settingsContent, settingsContent.indexOfChild(algoGroup) + 1);
         MaterialButton tfliteBtn = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
         tfliteBtn.setText("Load custom model for video (.tflite / .onnx / AI Hub .zip)");
         tfliteBtn.setOnClickListener(v -> videoModelPicker.launch("*/*"));
@@ -1008,9 +1013,34 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         ensureFaces();
     }
 
+    /** The two bundled mpv shader presets, as a row under the built-in scalers. */
+    private void addShaderButtons(ViewGroup parent, int at) {
+        TextView label = new TextView(this);
+        label.setText("Neural shaders (GPU)");
+        parent.addView(label, at);
+        final String[] names = {"ArtCNN: live action", "Anime4K: animation"};
+        final int[] modes = {UpscaleRenderer.MODE_ARTCNN, UpscaleRenderer.MODE_ANIME4K};
+        for (int i = 0; i < names.length; i++) {
+            final int mode = modes[i];
+            MaterialButton b = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+            b.setText(names[i]);
+            b.setOnClickListener(v -> {
+                modeIndex = mode;
+                renderer.setMode(modeIndex);
+                saveSettings();
+                syncSettingsUi();
+                Toast.makeText(this, MODE_NAMES[mode] + " on" + (interpOn ? " (turn interpolation off to see it)" : ""), Toast.LENGTH_SHORT).show();
+            });
+            parent.addView(b, at + 1 + i);
+            shaderButtons.add(b);
+        }
+    }
+
     private void syncSettingsUi() {
         syncing = true;
-        if (modeIndex == UpscaleRenderer.MODE_NEURAL) {
+        for (int i = 0; i < shaderButtons.size(); i++)   // the chosen preset is shown filled in
+            shaderButtons.get(i).setAlpha(modeIndex == UpscaleRenderer.MODE_ARTCNN + i ? 1f : 0.55f);
+        if (modeIndex >= UpscaleRenderer.MODE_NEURAL) {
             algoGroup.clearChecked();
         } else {
             int algoId = modeIndex == UpscaleRenderer.MODE_BILINEAR ? R.id.algoOff : modeIndex == UpscaleRenderer.MODE_BICUBIC ? R.id.algoCubic : R.id.algoGsr;

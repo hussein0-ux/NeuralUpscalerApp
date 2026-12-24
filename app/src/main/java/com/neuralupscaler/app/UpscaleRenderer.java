@@ -35,7 +35,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         void onGlInfo(boolean gsrSupported, String renderer, String gsrError);
     }
 
-    public static final int MODE_BILINEAR = 0, MODE_BICUBIC = 1, MODE_GSR = 2, MODE_NEURAL = 3;
+    public static final int MODE_BILINEAR = 0, MODE_BICUBIC = 1, MODE_GSR = 2, MODE_NEURAL = 3, MODE_ARTCNN = 4, MODE_ANIME4K = 5;
     private static final String TAG = "UpscaleRenderer";
 
     private static final String OES_VERT = "attribute vec2 aPos;\nattribute vec2 aUv;\nuniform mat4 uTexMat;\nvarying vec2 vUv;\nvoid main() {\n  gl_Position = vec4(aPos, 0.0, 1.0);\n  vUv = (uTexMat * vec4(aUv, 0.0, 1.0)).xy;\n}";
@@ -345,7 +345,10 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         Matrix.setIdentityM(texMat, 0);
     }
 
-    public void setMode(int m) { mode = m; view.requestRender(); }
+    public void setMode(int m) { mode = m; shaderFailed = false; shaderProblem = null; view.requestRender(); }
+    /** Returns (once) why a neural shader preset was switched off, or null. */
+    public String takeShaderProblem() { String p = shaderNotice; shaderNotice = null; return p; }
+    private static boolean isShader(int m) { return m == MODE_ARTCNN || m == MODE_ANIME4K; }
     public void setSharpness(float s) { sharp = Math.max(0f, Math.min(1f, s)); view.requestRender(); }
     /**
      * Look settings, any thread, all 0..1. [lutStrength] scales whichever LUT is chosen (see setLut).
@@ -480,6 +483,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
 
+        shaderChain = null; shaderOut = null; shaderFailed = false;   // the old context took its GL objects with it
         progOes = build(OES_VERT, OES_FRAG);
         try { progOesDn = build(OES_VERT, OES_DENOISE_FRAG); } catch (Exception e) { Log.w(TAG, "Denoise shader not available: " + e.getMessage()); }
         progCubic = build("#version 300 es\n" + UP_VERT_BODY, CUBIC_FRAG);
@@ -545,6 +549,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 + "\nmode " + mode + " | interpolation " + (interpWasOn ? "on" : "off") + String.format(java.util.Locale.US, " | flow %.1f ms", flowMs)
                 + "\nsurface " + surfW + "x" + surfH + " | source " + fboW + "x" + fboH + (neuralEngine != null ? " | SR out " + srW + "x" + srH : "")
                 + "\nSR: " + (sr == null ? "none" : sr.backend + String.format(java.util.Locale.US, " | full-frame benchmark %.1f ms", sr.lastBenchMs()))
+                + (isShader(mode) ? "\nshader: " + (shaderProblem != null ? shaderProblem
+                        : interpWasOn ? "off while interpolation is on"
+                        : String.format(java.util.Locale.US, "%d passes, %.1f ms a frame", shaderChain == null ? 0 : shaderChain.passCount(), shaderMs)) : "")
                 + "\nfaces: " + (f == null ? "off" : f.info())
                 + "\ndepth: " + depthStatus
                 + "\nrelight structure " + structure + " tone " + tone + " | deinterlace " + deinterlace + "\n";
@@ -682,6 +689,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             }
             drawQuad();
+            sourceSeq++;
             if (deinterlace && !cmp) removeCombing();
             if (temporal && newFrame) {
                 // keep this frame's output as the next frame's history
@@ -712,6 +720,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             if (neuralEngine != null && neuralReady && (neuralEngine.isFullFrame() ? drawNeuralWhole(newFrame) : drawNeural())) return;
             m = progGsr != 0 ? MODE_GSR : MODE_BICUBIC; // never stall: fall back to GSR
         }
+        if (!isShader(m) && shaderChain != null) { shaderChain.release(); shaderChain = null; shaderOut = null; }   // free its textures
+        if (isShader(m)) {
+            if (drawShader(m)) return;
+            m = progGsr != 0 ? MODE_GSR : MODE_BICUBIC;
+        }
         presentSource(fboTex, fboW, fboH, m);
     }
 
@@ -726,6 +739,52 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (drawn && warp && srValid[0]) presentNeuralTex(srTexRing[0], srW, srH);
         return drawn;
     }
+
+    /** ArtCNN / Anime4K. False when the preset cannot run or cannot keep up; the caller then draws with GSR. */
+    private boolean drawShader(int m) {
+        if (shaderFailed || compare) return false;
+        final int preset = m == MODE_ARTCNN ? ShaderChain.ARTCNN : ShaderChain.ANIME4K;
+        try {
+            if (shaderChain == null || shaderChain.preset() != preset) {
+                if (shaderChain != null) shaderChain.release();
+                shaderChain = null; shaderOut = null;
+                shaderChain = new ShaderChain(ctx, preset);
+                shaderBudget.reset();
+            }
+            // A redraw of the same picture (slider, parallax, pause) reuses the last result.
+            if (shaderOut == null || shaderSeq != sourceSeq || shaderSurfW != surfW || shaderSurfH != surfH) {
+                GLES20.glFinish();
+                final long t0 = System.nanoTime();
+                shaderOut = shaderChain.run(fboTex, fboW, fboH, surfW, surfH);
+                GLES20.glFinish();
+                shaderMs = (System.nanoTime() - t0) / 1e6f;
+                shaderSeq = sourceSeq; shaderSurfW = surfW; shaderSurfH = surfH;
+                if (shaderBudget.add(shaderMs))
+                    return shaderOff(String.format(java.util.Locale.US, "Too slow on this video (%.0f ms a frame), using GSR", shaderBudget.averageMs()));
+            }
+        } catch (RuntimeException e) {
+            Log.e(TAG, "Neural shader failed", e);
+            return shaderOff(e.getMessage() != null ? e.getMessage() : "Neural shader failed");
+        }
+        presentNeuralTex(shaderOut.tex, shaderOut.w, shaderOut.h);
+        return true;
+    }
+
+    private boolean shaderOff(String why) {
+        shaderFailed = true; shaderProblem = why; shaderNotice = why; shaderOut = null;
+        if (shaderChain != null) { shaderChain.release(); shaderChain = null; }   // a retry starts fresh
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        return false;
+    }
+
+    private ShaderChain shaderChain;
+    private ShaderChain.Out shaderOut;
+    private final ShaderBudget shaderBudget = new ShaderBudget(36f, 12, 48);   // 24 fps leaves 41.7 ms a frame
+    private int sourceSeq, shaderSeq, shaderSurfW, shaderSurfH;
+    private volatile float shaderMs;
+    private volatile boolean shaderFailed;
+    private volatile String shaderProblem, shaderNotice;
 
     /** Draws a plain RGBA frame texture (top row first) to the screen with the GSR / bicubic / bilinear shaders. */
     private void presentSource(int tex, int w, int h, int m) {
@@ -1183,7 +1242,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     private void drawInterp(boolean newFrame, boolean pairOk, int m) {
         final boolean neuralMode = m == MODE_NEURAL && neuralEngine != null && neuralReady && neuralEngine.isFullFrame();
-        if (m == MODE_NEURAL && !neuralMode) m = progGsr != 0 ? MODE_GSR : MODE_BICUBIC;
+        if ((m == MODE_NEURAL && !neuralMode) || isShader(m)) m = progGsr != 0 ? MODE_GSR : MODE_BICUBIC;   // shaders are not run on in-between frames
 
         if (!newFrame) {
             if (flushDue) { flushDue = false; showSlot(cur, m, neuralMode); lastShown = cur; midShown = false; return; }
