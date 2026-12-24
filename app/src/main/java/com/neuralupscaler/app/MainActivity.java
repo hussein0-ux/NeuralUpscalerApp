@@ -84,6 +84,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private final Handler handler = new Handler(Looper.getMainLooper());
     private DefaultHttpDataSource.Factory httpFactory;
     private final List<MaterialButton> shaderButtons = new ArrayList<>();
+    private boolean artCnnOn, artCnnLoaded;   // the choice, and whether the current neural engine is ArtCNN
+    private volatile int modelLoadToken;      // a newer choice discards a model that is still loading
     private int openToken;   // a newer open cancels the result of an older, slower probe
     private SharedPreferences prefs;
     private ParallaxController parallax;
@@ -250,6 +252,13 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private final ActivityResultLauncher<String> videoModelPicker =
             registerForActivityResult(new ActivityResultContracts.GetContent(), uri -> {
                 if (uri == null) return;
+                artCnnOn = false;
+                loadVideoModel(uri, false);
+            });
+
+    /** Loads and benchmarks a video model off the GL thread, then switches to it. [source] is a Uri or an asset name. */
+    private void loadVideoModel(final Object source, final boolean artCnn) {
+                final int token = ++modelLoadToken;
                 final int w = srcW, h = srcH;
                 final int dw = renderer.getOutW(), dh = renderer.getOutH();
                 final float fps = videoFps();
@@ -258,11 +267,17 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 new Thread(() -> {
                     SrEngine engine = null;
                     try {
-                        engine = new SrEngine(this, uri, true);
+                        Object model = source;
+                        if (artCnn) {   // the bundled model, resized to this video
+                            final int[] size = OnnxSize.modelSize(w, h);
+                            model = OnnxSize.withInputSize(readAssetBytes("models/ArtCNN_C4F16_rgb.onnx"), size[0], size[1], 2);
+                        }
+                        engine = new SrEngine(this, model, true);
                         final String verdict = engine.realtimeVerdict(w, h, dw, dh, fps);
                         if (verdict != null) {
                             engine.close();
                             runOnUiThread(() -> {
+                                if (artCnn && token == modelLoadToken) { artCnnOn = false; saveSettings(); syncSettingsUi(); }
                                 android.widget.TextView tv = new android.widget.TextView(this);
                                 tv.setText(verdict);
                                 tv.setTextIsSelectable(true);
@@ -291,14 +306,22 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                         }
                         final String readyMsg = String.format(Locale.US, "Neural ready: %dx, %s\n%s", ok.scale, ok.backend, ok.modelInfo) + t;
                         glView.queueEvent(() -> {
+                            if (token != modelLoadToken) { ok.close(); return; }   // the user chose something else meanwhile
                             SrEngine old = renderer.getNeuralEngine();
                             renderer.setNeuralEngine(ok, budget);
                             if (old != null) old.close();
                             modeIndex = UpscaleRenderer.MODE_NEURAL;
                             renderer.setMode(modeIndex);
                             runOnUiThread(() -> {
+                                artCnnOn = artCnn;
+                                artCnnLoaded = artCnn;
                                 saveSettings();
                                 syncSettingsUi();
+                                if (artCnn) {   // reloads on every change of video size, so no dialog
+                                    Toast.makeText(this, String.format(Locale.US, "ArtCNN ready: %dx%d on %s, %.1f ms a frame",
+                                            ok.tileW, ok.tileH, ok.backend, ok.benchmarkFullFrameMs()), Toast.LENGTH_LONG).show();
+                                    return;
+                                }
                                 android.widget.TextView tv = new android.widget.TextView(this);
                                 tv.setText(readyMsg);
                                 tv.setTextIsSelectable(true);
@@ -310,10 +333,38 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                     } catch (Throwable e) {
                         if (engine != null) engine.close();
                         final String msg = e.getMessage();
-                        runOnUiThread(() -> Toast.makeText(this, "Failed to load model: " + msg, Toast.LENGTH_LONG).show());
+                        runOnUiThread(() -> {
+                            if (artCnn && token == modelLoadToken) { artCnnOn = false; saveSettings(); syncSettingsUi(); }
+                            Toast.makeText(this, "Failed to load model: " + msg, Toast.LENGTH_LONG).show();
+                        });
                     }
                 }, "sr-load").start();
-            });
+    }
+
+    /** ArtCNN on the NPU, sized for the current video. */
+    private void useArtCnn() {
+        if (srcW <= 0 || srcH <= 0) {   // loads as soon as a video reports its size
+            artCnnOn = true;
+            saveSettings();
+            Toast.makeText(this, "ArtCNN will load when a video is open", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        artCnnOn = true;
+        final int[] want = OnnxSize.modelSize(srcW, srcH);
+        final SrEngine now = renderer.getNeuralEngine();
+        if (modeIndex == UpscaleRenderer.MODE_NEURAL && now != null && now.tileW == want[0] && now.tileH == want[1] && artCnnLoaded) return;
+        loadVideoModel(null, true);
+    }
+
+    private byte[] readAssetBytes(String name) throws java.io.IOException {
+        try (java.io.InputStream in = getAssets().open(name)) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            return out.toByteArray();
+        }
+    }
 
     private float videoFps() {
         Format f = player != null ? player.getVideoFormat() : null;
@@ -326,6 +377,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
             updateProgress();
             String why = renderer.takeNeuralDemotion();
             if (why != null) {
+                artCnnOn = false;
                 modeIndex = UpscaleRenderer.MODE_GSR;
                 renderer.setMode(modeIndex);
                 saveSettings();
@@ -520,6 +572,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 srcH = vs.height;
                 srcPar = vs.pixelWidthHeightRatio > 0 ? vs.pixelWidthHeightRatio : 1f;
                 renderer.setSourceSize(srcW, srcH);
+                if (artCnnOn && srcW > 0 && srcH > 0) useArtCnn();   // the model is fixed-size: follow the video
                 applyLayoutMode();
                 maybeAutoPreset();
                 hintFrameRate();
@@ -686,6 +739,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 return;
             }
             modeIndex = idx;
+            artCnnOn = false;
+            modelLoadToken++;
             renderer.setMode(modeIndex);
             saveSettings();
             syncSettingsUi();
@@ -1018,13 +1073,16 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         TextView label = new TextView(this);
         label.setText("Neural shaders (GPU)");
         parent.addView(label, at);
-        final String[] names = {"ArtCNN: live action", "Anime4K: animation"};
+        final String[] names = {"ArtCNN: live action (NPU)", "Anime4K: animation (GPU, may be slow)"};
         final int[] modes = {UpscaleRenderer.MODE_ARTCNN, UpscaleRenderer.MODE_ANIME4K};
         for (int i = 0; i < names.length; i++) {
             final int mode = modes[i];
             MaterialButton b = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
             b.setText(names[i]);
             b.setOnClickListener(v -> {
+                if (mode == UpscaleRenderer.MODE_ARTCNN) { useArtCnn(); return; }
+                artCnnOn = false;
+                modelLoadToken++;
                 modeIndex = mode;
                 renderer.setMode(modeIndex);
                 saveSettings();
@@ -1039,7 +1097,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private void syncSettingsUi() {
         syncing = true;
         for (int i = 0; i < shaderButtons.size(); i++)   // the chosen preset is shown filled in
-            shaderButtons.get(i).setAlpha(modeIndex == UpscaleRenderer.MODE_ARTCNN + i ? 1f : 0.55f);
+            shaderButtons.get(i).setAlpha((i == 0 ? artCnnOn && modeIndex == UpscaleRenderer.MODE_NEURAL
+                    : modeIndex == UpscaleRenderer.MODE_ANIME4K) ? 1f : 0.55f);
         if (modeIndex >= UpscaleRenderer.MODE_NEURAL) {
             algoGroup.clearChecked();
         } else {
@@ -1064,7 +1123,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     private void loadSettings() {
         modeIndex = prefs.getInt("mode", UpscaleRenderer.MODE_GSR);
-        if (modeIndex == UpscaleRenderer.MODE_NEURAL) modeIndex = UpscaleRenderer.MODE_GSR; // Reset on load since we don't save the Uri
+        artCnnOn = prefs.getBoolean("artcnn", false) || modeIndex == UpscaleRenderer.MODE_ARTCNN;   // loads with the first video
+        if (modeIndex == UpscaleRenderer.MODE_NEURAL || modeIndex == UpscaleRenderer.MODE_ARTCNN)
+            modeIndex = UpscaleRenderer.MODE_GSR; // Reset on load since we don't save the Uri
         resIndex = Math.max(0, Math.min(RES_H.length - 1, prefs.getInt("res", 0)));
         sharpPct = prefs.getInt("sharp", 80);
         interpOn = prefs.getBoolean("interp", false);
@@ -1103,6 +1164,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     }
 
     private void saveSettings() {
+        prefs.edit().putBoolean("artcnn", artCnnOn).apply();
         prefs.edit()
                 .putInt("mode", modeIndex)
                 .putInt("res", resIndex)

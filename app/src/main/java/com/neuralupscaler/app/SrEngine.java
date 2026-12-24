@@ -51,6 +51,7 @@ final class SrEngine implements AutoCloseable {
 
     /** The picked file (Uri) or an asset path (String), read fully. */
     private static byte[] readModelBytes(Context ctx, Object modelSource) throws Exception {
+        if (modelSource instanceof byte[]) return (byte[]) modelSource;   // a bundled model resized in memory
         InputStream in = modelSource instanceof Uri
                 ? ctx.getContentResolver().openInputStream((Uri) modelSource)
                 : ctx.getAssets().open((String) modelSource);
