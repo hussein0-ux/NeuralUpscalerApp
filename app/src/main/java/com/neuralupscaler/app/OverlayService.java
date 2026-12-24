@@ -97,10 +97,10 @@ public final class OverlayService extends Service implements UpscaleRenderer.Cal
         glView = new GLSurfaceView(this);
         glView.setEGLContextClientVersion(3);
         renderer = new UpscaleRenderer(this, glView, this);
+        glView.setRenderer(renderer);   // first: the setters below ask for a render, which needs the GL thread
         renderer.setSourceSize(captureW, captureH);
         renderer.setMode(UpscaleRenderer.MODE_GSR);
         renderer.setSharpness(getSharedPreferences("settings", MODE_PRIVATE).getInt("sharp", 80) / 100f);
-        glView.setRenderer(renderer);
         glView.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
 
         hud = new TextView(this);
