@@ -148,6 +148,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private TextView faceInfoTv;
     private final AudioDelay audioDelay = new AudioDelay();   // sound delay that matches the picture lag of the enhancement steps
     private int avPct = 40;         // audio delay, 1% = 2 ms, so 40% = 80 ms
+    private int casPct = 0;        // contrast adaptive sharpening; off by default, not part of the presets
     private int skinPct = 0;       // synthetic skin texture; off by default, not part of the presets
     // Episodes: the videos of the chosen folder, sorted by name.
     private final List<Uri> folderUris = new ArrayList<>();
@@ -909,6 +910,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         addLookRow(rows, "Saturation (50 = unchanged)", satPct, v -> satPct = v);
         addLookRow(rows, "Luminance (50 = unchanged, +-1 stop)", lumPct, v -> lumPct = v);
         addRow(rows, "Neural strength (100 = model only, lower blends the plain upscale back in to cut the plastic look)", neuralPct, v -> neuralPct = v, false);
+        addRow(rows, "Contrast sharpen (CAS, all modes)", casPct, v -> casPct = v, false);
         addRow(rows, "Skin texture (adds fine pore-like detail to smooth skin tones; invented, not recovered)", skinPct, v -> skinPct = v, false);
         addRow(rows, "Audio delay (1% = 2 ms; 40% = 80 ms). The generated-frame and neural steps hold the picture back by 1 to 2 frames, raise this until lips match the voice", avPct, v -> avPct = v, false);
         addRow(rows, "Face restoration (0 = off; needs the two face models, uses the NPU, can cost smoothness)", facePct, v -> facePct = v, false);
@@ -1065,6 +1067,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         renderer.setGrade(satPct / 50f, (lumPct - 50) / 50f);
         renderer.setNeuralBlend(1f - neuralPct / 100f);
         renderer.setSkin(skinPct / 100f);
+        renderer.setCas(casPct / 100f);
         renderer.setFaceAmount(facePct / 100f);
         audioDelay.setDelayMs(avPct * 2);
         renderer.setPictureLagMs(avPct * 2);   // the same lag that the sound is delayed by: faces are placed where the picture is
@@ -1149,6 +1152,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         blendPct = prefs.getInt("blendPct", 0);
         neuralPct = prefs.getInt("neuralPct", 100);
         skinPct = prefs.getInt("skinPct", 0);
+        casPct = prefs.getInt("casPct", 0);
         facePct = prefs.getInt("facePct2", 100);
         avPct = prefs.getInt("avPct", 40);
         invPct = prefs.getInt("invPct2", 100);
@@ -1184,6 +1188,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                 .putInt("blendPct", blendPct)
                 .putInt("neuralPct", neuralPct)
                 .putInt("skinPct", skinPct)
+                .putInt("casPct", casPct)
                 .putInt("facePct2", facePct)
                 .putInt("avPct", avPct)
                 .putInt("invPct2", invPct)

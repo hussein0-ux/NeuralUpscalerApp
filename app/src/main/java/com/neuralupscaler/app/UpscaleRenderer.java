@@ -853,8 +853,12 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     /** Strength of the synthetic skin texture (look.frag), 0..1. */
     public void setSkin(float amount) { this.skinAmt = clamp01(amount); }
 
+    private volatile float casAmt;
+    /** Contrast adaptive sharpening (look.frag), 0..1, any upscaler. */
+    public void setCas(float amount) { this.casAmt = clamp01(amount); view.requestRender(); }
+
     private boolean lookWanted() {
-        return progLook != 0 && !compare && ((lutKeyA != null && lutAmt > 0f) || clarity > 0f || vibrance > 0f || grainAmt > 0f || skinAmt > 0f || debandAmt > 0f
+        return progLook != 0 && !compare && ((lutKeyA != null && lutAmt > 0f) || clarity > 0f || vibrance > 0f || grainAmt > 0f || skinAmt > 0f || debandAmt > 0f || casAmt > 0f
                 || saturation != 1f || luminance != 0f || splitPos >= 0f);
     }
 
@@ -890,6 +894,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uLutAmt"), useLut ? lutAmt : 0f);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uGrain"), grainAmt);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uSkin"), skinAmt);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uCas"), casAmt);
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uDeband"), debandAmt);
         // the source's gradient steps are stretched by the upscale, so search about 6 source pixels out
         GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uRange"), Math.max(8f, Math.min(48f, 6f * surfH / Math.max(1, srcH))));

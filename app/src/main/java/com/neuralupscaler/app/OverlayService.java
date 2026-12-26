@@ -101,7 +101,7 @@ public final class OverlayService extends Service implements UpscaleRenderer.Cal
         glView.setRenderer(renderer);   // first: the setters below ask for a render, which needs the GL thread
         renderer.setCaptureSize(captureW, captureH);
         renderer.setMode(UpscaleRenderer.MODE_GSR);
-        renderer.setSharpness(getSharedPreferences("settings", MODE_PRIVATE).getInt("sharp", 80) / 100f);
+        applyLook(LookSettings.from(getSharedPreferences("settings", MODE_PRIVATE).getAll()));
         glView.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
 
         hud = new TextView(this);
@@ -125,6 +125,17 @@ public final class OverlayService extends Service implements UpscaleRenderer.Cal
         params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         windowManager.addView(root, params);
         main.post(hudTick);
+    }
+
+    /** The player's saved look, read once when the overlay starts. */
+    private void applyLook(LookSettings s) {
+        renderer.setSharpness(s.sharp);
+        renderer.setLook(s.lut, s.clarity, s.vibrance, s.aa, s.dither, s.detail, s.denoise, s.grain);
+        renderer.setClean(s.deband, s.temporal, s.deblock);
+        renderer.setLut(s.lutA, s.lutB, s.blend, false);
+        renderer.setGrade(s.saturation, s.luminance);
+        renderer.setSkin(s.skin);
+        renderer.setCas(s.cas);
     }
 
     private void updateCaptureSize() {

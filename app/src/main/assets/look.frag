@@ -19,6 +19,7 @@ uniform float uTetra;    // 1 = tetrahedral interpolation, 0 = trilinear (the GP
 uniform float uSat;      // 1 = unchanged
 uniform float uLum;      // stops, 0 = unchanged
 uniform float uSplit;    // A/B: the left part of the screen (x fraction) shows the frame before this pass; < 0 = off
+uniform float uCas;      // 0 = off. Contrast adaptive sharpening
 uniform float uGrain;    // 0 = off
 uniform float uFrame;    // changes every presented frame, so the grain is new each frame
 uniform float uSkin;     // 0 = off. Pore-scale texture added to smooth skin-toned areas
@@ -96,6 +97,20 @@ void main()
 	vec3 c = textureLod(ps0, uv, 0.0).rgb;
 	vec3 c0 = c; // the frame as it arrives, for the A/B split
 	vec3 lw = vec3(0.299, 0.587, 0.114);
+
+	// Contrast Adaptive Sharpening, 5 taps, after AMD FidelityFX CAS (MIT, see CAS_LICENSE.txt). Sharpens less where the
+	// local contrast is already high, so strong edges do not ring.
+	if (uCas > 0.0)
+	{
+		vec2 o = 1.0 / uRes;
+		vec3 n = textureLod(ps0, uv + vec2(0.0,  o.y), 0.0).rgb, s = textureLod(ps0, uv + vec2(0.0, -o.y), 0.0).rgb;
+		vec3 w = textureLod(ps0, uv + vec2(-o.x, 0.0), 0.0).rgb, e = textureLod(ps0, uv + vec2( o.x, 0.0), 0.0).rgb;
+		vec3 mn = min(c, min(min(n, s), min(w, e))), mx = max(c, max(max(n, s), max(w, e)));
+		vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+		vec3 k = -amp / mix(8.0, 5.0, uCas);
+		vec3 sharpened = clamp((c + (n + s + w + e) * k) / (1.0 + 4.0 * k), 0.0, 1.0);
+		c = mix(c, sharpened, min(1.0, uCas * 2.0)); // fade in over the lower half of the slider
+	}
 
 	if (uDeband > 0.0)
 	{
