@@ -36,4 +36,16 @@ public class LookSettingsTest {
         assertEquals(0.4f, s.cas, 1e-6f);
         assertEquals(0.5f, s.sharp, 1e-6f);
     }
+
+    @Test public void effectSlidersAreReadInShaderOrder() {
+        assertArrayEquals(new float[6], LookSettings.from(new HashMap<>()).fx, 1e-6f);
+        Map<String, Object> p = new HashMap<>();
+        p.put("bloomPct", 10);
+        p.put("rainPct", 20);
+        p.put("fogPct", 30);
+        p.put("reliefPct", 40);
+        p.put("glossPct", 50);
+        p.put("reflectPct", 60);
+        assertArrayEquals(new float[]{0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f}, LookSettings.from(p).fx, 1e-6f);
+    }
 }

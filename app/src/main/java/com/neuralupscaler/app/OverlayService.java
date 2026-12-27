@@ -136,6 +136,7 @@ public final class OverlayService extends Service implements UpscaleRenderer.Cal
         renderer.setGrade(s.saturation, s.luminance);
         renderer.setSkin(s.skin);
         renderer.setCas(s.cas);
+        renderer.setFx(s.fx);
     }
 
     private void updateCaptureSize() {

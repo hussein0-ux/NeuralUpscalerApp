@@ -854,11 +854,20 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     public void setSkin(float amount) { this.skinAmt = clamp01(amount); }
 
     private volatile float casAmt;
+    private volatile float[] fx = new float[LookSettings.FX_KEYS.length];
+    private static final String[] FX_UNIFORMS = {"uBloom", "uRain", "uFog", "uRelief", "uGloss", "uReflect"};
+    private static final int FX_BLOOM = 0;
+    /** Screen-space effects (look.frag), 0..1 each, in the order of LookSettings.FX_KEYS. */
+    public void setFx(float[] amounts) { this.fx = amounts.clone(); view.requestRender(); }
+    private boolean fxOn() {
+        for (float v : fx) if (v > 0f) return true;
+        return false;
+    }
     /** Contrast adaptive sharpening (look.frag), 0..1, any upscaler. */
     public void setCas(float amount) { this.casAmt = clamp01(amount); view.requestRender(); }
 
     private boolean lookWanted() {
-        return progLook != 0 && !compare && ((lutKeyA != null && lutAmt > 0f) || clarity > 0f || vibrance > 0f || grainAmt > 0f || skinAmt > 0f || debandAmt > 0f || casAmt > 0f
+        return progLook != 0 && !compare && ((lutKeyA != null && lutAmt > 0f) || clarity > 0f || vibrance > 0f || grainAmt > 0f || skinAmt > 0f || debandAmt > 0f || casAmt > 0f || fxOn()
                 || saturation != 1f || luminance != 0f || splitPos >= 0f);
     }
 
@@ -885,6 +894,12 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, useB ? lutB.tex : 0);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lookTex);
+        final float[] effects = fx;
+        final boolean bloom = effects[FX_BLOOM] > 0f;
+        if (bloom) GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, bloom ? GLES20.GL_LINEAR_MIPMAP_LINEAR : GLES20.GL_LINEAR);
+        for (int i = 0; i < FX_UNIFORMS.length; i++) GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, FX_UNIFORMS[i]), effects[i]);
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(progLook, "uTime"), (System.nanoTime() % 1_000_000_000_000L) / 1e9f);
         GLES20.glUniform1i(GLES20.glGetUniformLocation(progLook, "ps0"), 0);
         GLES20.glUniform1i(GLES20.glGetUniformLocation(progLook, "uLut"), 3);
         GLES20.glUniform1i(GLES20.glGetUniformLocation(progLook, "uLutB"), 4);

@@ -21,11 +21,37 @@ uniform float uLum;      // stops, 0 = unchanged
 uniform float uSplit;    // A/B: the left part of the screen (x fraction) shows the frame before this pass; < 0 = off
 uniform float uCas;      // 0 = off. Contrast adaptive sharpening
 uniform float uGrain;    // 0 = off
+// Screen-space imitations, all 0 = off. They only see the finished picture, not the scene's geometry or materials.
+uniform float uBloom;    // glow around bright areas (needs mipmaps on ps0)
+uniform float uRain;     // streaks falling over the picture
+uniform float uFog;      // haze in a band around the horizon
+uniform float uRelief;   // fake surface depth from brightness
+uniform float uGloss;    // fake specular highlights from brightness
+uniform float uReflect;  // fake wet floor mirroring the picture above the horizon
+uniform float uTime;     // seconds
 uniform float uFrame;    // changes every presented frame, so the grain is new each frame
 uniform float uSkin;     // 0 = off. Pore-scale texture added to smooth skin-toned areas
 uniform float uDeband;   // 0 = off. Smooths 8-bit gradient steps, then dithers the result
 uniform float uRange;    // deband search radius in output pixels
 out vec4 outColor;
+
+float luma(vec3 v) { return dot(v, vec3(0.299, 0.587, 0.114)); }
+
+// Value noise 0..1.
+float smoothNoise(vec2 p)
+{
+	vec2 i = floor(p), f = fract(p);
+	f = f * f * (3.0 - 2.0 * f);
+	vec3 a = fract(vec3(i.xyx) * 0.1031); a += dot(a, a.yzx + 33.33);
+	float n00 = fract((a.x + a.y) * a.z);
+	vec3 b = fract(vec3(i.xyx + vec3(1.0, 0.0, 1.0)) * 0.1031); b += dot(b, b.yzx + 33.33);
+	float n10 = fract((b.x + b.y) * b.z);
+	vec3 c = fract(vec3(i.xyx + vec3(0.0, 1.0, 0.0)) * 0.1031); c += dot(c, c.yzx + 33.33);
+	float n01 = fract((c.x + c.y) * c.z);
+	vec3 d = fract(vec3(i.xyx + vec3(1.0, 1.0, 1.0)) * 0.1031); d += dot(d, d.yzx + 33.33);
+	float n11 = fract((d.x + d.y) * d.z);
+	return mix(mix(n00, n10, f.x), mix(n01, n11, f.x), f.y);
+}
 
 float hash12(vec2 p)
 {
@@ -132,6 +158,52 @@ void main()
 		c = mix(sum / 7.0, c, smoothstep(thr, 2.0 * thr, spread));
 	}
 
+	// Fake geometry and materials: read brightness as height, light it from the top left.
+	if (uRelief > 0.0 || uGloss > 0.0)
+	{
+		vec2 o = 2.0 / uRes;
+		vec2 grad = vec2(luma(textureLod(ps0, uv + vec2(o.x, 0.0), 0.0).rgb) - luma(textureLod(ps0, uv - vec2(o.x, 0.0), 0.0).rgb),
+		                 luma(textureLod(ps0, uv + vec2(0.0, o.y), 0.0).rgb) - luma(textureLod(ps0, uv - vec2(0.0, o.y), 0.0).rgb));
+		c = clamp(c * (1.0 + uRelief * 1.2 * dot(grad, vec2(0.707, -0.707))), 0.0, 1.0);
+		if (uGloss > 0.0)
+		{
+			vec3 nrm = normalize(vec3(-grad * 1.5, 1.0)), h = normalize(vec3(-0.5, 0.5, 0.7));
+			float spec = max(0.0, pow(max(dot(nrm, h), 0.0), 8.0) - pow(h.z, 8.0)); // nothing on flat areas
+			c += (1.0 - c) * spec * uGloss * luma(c);
+		}
+	}
+
+	// Fake wet floor: below the horizon, mirror what is above it, with ripples. Bright things reflect most.
+	const float HORIZON = 0.4;
+	if (uReflect > 0.0 && uv.y < HORIZON)
+	{
+		float ripple = (smoothNoise(vec2(uv.x * 40.0, uv.y * 120.0 + uTime * 2.0)) - 0.5) * 0.012;
+		vec3 r = textureLod(ps0, vec2(uv.x + ripple, 2.0 * HORIZON - uv.y), 0.0).rgb;
+		c += (1.0 - c) * r * r * uReflect * 0.7 * smoothstep(0.0, HORIZON, uv.y);
+	}
+
+	// Fake volumetric fog: a drifting haze where distant things usually are.
+	if (uFog > 0.0)
+	{
+		float d = (uv.y - 0.55) / 0.22;
+		float drift = 0.7 + 0.6 * smoothNoise(uv * vec2(4.0, 6.0) + vec2(uTime * 0.15, 0.0));
+		c = mix(c, vec3(0.65, 0.69, 0.74), clamp(exp(-d * d) * drift * uFog * 0.6, 0.0, 1.0));
+	}
+
+	// Bloom: the bright parts of three small mip levels, added back on top.
+	if (uBloom > 0.0)
+	{
+		vec3 glow = vec3(0.0);
+		for (int level = 3; level <= 5; level++)
+		{
+			vec2 o = exp2(float(level)) * 0.75 / uRes;
+			vec3 a = 0.25 * (textureLod(ps0, uv + o, float(level)).rgb + textureLod(ps0, uv - o, float(level)).rgb
+			               + textureLod(ps0, uv + vec2(o.x, -o.y), float(level)).rgb + textureLod(ps0, uv + vec2(-o.x, o.y), float(level)).rgb);
+			glow += a * smoothstep(0.15, 0.7, luma(a));
+		}
+		c += (1.0 - c) * clamp(glow * uBloom * 1.2, 0.0, 1.0);
+	}
+
 	if (uVibrance > 0.0)
 	{
 		float sat = max(c.x, max(c.y, c.z)) - min(c.x, min(c.y, c.z));
@@ -181,6 +253,25 @@ void main()
 		float flatArea = 1.0 - smoothstep(0.01, 0.05, abs(y0 - m));
 		float n = grainNoise(gl_FragCoord.xy * 0.7, vec2(uFrame * 3.1 + 91.0, uFrame * 5.9 + 17.0));
 		c = clamp(c + vec3(n * uSkin * 0.04 * skin * flatArea), 0.0, 1.0);
+	}
+
+	// Rain: two layers of slanted streaks falling at different speeds.
+	if (uRain > 0.0)
+	{
+		vec2 p = gl_FragCoord.xy / uRes.y;
+		p.x += p.y * 0.12;
+		float drops = 0.0;
+		for (int layer = 0; layer < 2; layer++)
+		{
+			float columns = 90.0 + 70.0 * float(layer);
+			float x = p.x * columns;
+			float seed = hash12(vec2(floor(x), float(layer) + 3.0));
+			float y = p.y * (7.0 + 3.0 * float(layer)) + uTime * (11.0 + 5.0 * seed) + seed * 17.0;
+			float present = step(hash12(vec2(floor(x), floor(y)) + 5.0), 0.3);
+			float tail = smoothstep(0.55, 0.75, fract(y)) * (1.0 - smoothstep(0.9, 1.0, fract(y)));
+			drops += present * tail * (1.0 - smoothstep(0.1, 0.45, abs(fract(x) - 0.5))) * (1.0 - 0.35 * float(layer));
+		}
+		c += (1.0 - c) * vec3(0.6, 0.66, 0.75) * clamp(drops, 0.0, 1.0) * uRain;
 	}
 
 	// Anti-plastic grain: new every frame, strongest in the midtones, same on all channels (luma grain).

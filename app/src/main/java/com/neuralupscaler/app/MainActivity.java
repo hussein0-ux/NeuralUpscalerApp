@@ -149,6 +149,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private final AudioDelay audioDelay = new AudioDelay();   // sound delay that matches the picture lag of the enhancement steps
     private int avPct = 40;         // audio delay, 1% = 2 ms, so 40% = 80 ms
     private int casPct = 0;        // contrast adaptive sharpening; off by default, not part of the presets
+    private final int[] fxPct = new int[LookSettings.FX_KEYS.length];   // screen-space effects, all off by default
+    private static final String[] FX_LABELS = {"Bloom", "Rain", "Fog (simulated)", "Geometry relief (simulated)",
+            "Material gloss, PBR look (simulated)", "Wet-floor reflections (simulated)"};
     private int skinPct = 0;       // synthetic skin texture; off by default, not part of the presets
     // Episodes: the videos of the chosen folder, sorted by name.
     private final List<Uri> folderUris = new ArrayList<>();
@@ -911,6 +914,10 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         addLookRow(rows, "Luminance (50 = unchanged, +-1 stop)", lumPct, v -> lumPct = v);
         addRow(rows, "Neural strength (100 = model only, lower blends the plain upscale back in to cut the plastic look)", neuralPct, v -> neuralPct = v, false);
         addRow(rows, "Contrast sharpen (CAS, all modes)", casPct, v -> casPct = v, false);
+        for (int i = 0; i < fxPct.length; i++) {
+            final int effect = i;
+            addRow(rows, FX_LABELS[i], fxPct[i], v -> fxPct[effect] = v, false);
+        }
         addRow(rows, "Skin texture (adds fine pore-like detail to smooth skin tones; invented, not recovered)", skinPct, v -> skinPct = v, false);
         addRow(rows, "Audio delay (1% = 2 ms; 40% = 80 ms). The generated-frame and neural steps hold the picture back by 1 to 2 frames, raise this until lips match the voice", avPct, v -> avPct = v, false);
         addRow(rows, "Face restoration (0 = off; needs the two face models, uses the NPU, can cost smoothness)", facePct, v -> facePct = v, false);
@@ -1068,6 +1075,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         renderer.setNeuralBlend(1f - neuralPct / 100f);
         renderer.setSkin(skinPct / 100f);
         renderer.setCas(casPct / 100f);
+        final float[] effects = new float[fxPct.length];
+        for (int i = 0; i < effects.length; i++) effects[i] = fxPct[i] / 100f;
+        renderer.setFx(effects);
         renderer.setFaceAmount(facePct / 100f);
         audioDelay.setDelayMs(avPct * 2);
         renderer.setPictureLagMs(avPct * 2);   // the same lag that the sound is delayed by: faces are placed where the picture is
@@ -1153,6 +1163,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         neuralPct = prefs.getInt("neuralPct", 100);
         skinPct = prefs.getInt("skinPct", 0);
         casPct = prefs.getInt("casPct", 0);
+        for (int i = 0; i < fxPct.length; i++) fxPct[i] = prefs.getInt(LookSettings.FX_KEYS[i], 0);
         facePct = prefs.getInt("facePct2", 100);
         avPct = prefs.getInt("avPct", 40);
         invPct = prefs.getInt("invPct2", 100);
@@ -1173,6 +1184,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
 
     private void saveSettings() {
         prefs.edit().putBoolean("artcnn", artCnnOn).apply();
+        final android.content.SharedPreferences.Editor fxEditor = prefs.edit();
+        for (int i = 0; i < fxPct.length; i++) fxEditor.putInt(LookSettings.FX_KEYS[i], fxPct[i]);
+        fxEditor.apply();
         prefs.edit()
                 .putInt("mode", modeIndex)
                 .putInt("res", resIndex)

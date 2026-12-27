@@ -7,7 +7,12 @@ final class LookSettings {
     final String lutA, lutB;
     final float sharp, lut, blend, clarity, vibrance, aa, dither, detail, denoise, grain, deband, temporal, deblock, saturation, luminance, skin, cas;
 
+    /** Saved keys of the screen-space effects, in the order the renderer takes them. */
+    static final String[] FX_KEYS = {"bloomPct", "rainPct", "fogPct", "reliefPct", "glossPct", "reflectPct"};
+    final float[] fx = new float[FX_KEYS.length];
+
     private LookSettings(Map<String, ?> p) {
+        for (int i = 0; i < fx.length; i++) fx[i] = pct(p, FX_KEYS[i], 0);
         lutA = text(p, "lutKeyA");
         lutB = text(p, "lutKeyB");
         sharp = pct(p, "sharp", 80);
