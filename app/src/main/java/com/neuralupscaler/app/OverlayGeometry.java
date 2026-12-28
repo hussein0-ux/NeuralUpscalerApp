@@ -7,10 +7,11 @@ public final class OverlayGeometry {
     private OverlayGeometry() {}
 
     /**
-     * Window opacity of the overlay. Android 12 and newer drop touches that pass through an overlay from another app
-     * when its opacity is above 0.8, which would make the game underneath untouchable.
+     * Window opacity of the overlay. Android 12 and newer drop touches that pass through another app's overlays when
+     * their combined opacity is above 0.8. The GLSurfaceView has its own layer on top of the window's, so both count:
+     * 1 - (1 - 0.55)^2 = 0.7975.
      */
-    public static final float PASS_THROUGH_ALPHA = 0.8f;
+    public static final float PASS_THROUGH_ALPHA = 0.55f;
 
     /** Capture size as a percentage of the screen, rounded down to even numbers. Returns {width, height}. */
     public static int[] captureSize(int screenW, int screenH, int percent) {

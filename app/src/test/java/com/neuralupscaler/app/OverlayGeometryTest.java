@@ -31,9 +31,11 @@ public class OverlayGeometryTest {
     }
 
     @Test public void touchesPassThroughOnlyBelowTheAndroidLimit() {
-        // Android 12+ drops touches that pass through an overlay more opaque than 0.8
-        assertTrue(OverlayGeometry.PASS_THROUGH_ALPHA <= 0.8f);
-        assertTrue(OverlayGeometry.PASS_THROUGH_ALPHA > 0.5f);
+        // Android 12+ drops touches under overlays whose COMBINED opacity is above 0.8. The overlay is two surfaces,
+        // the window and the GLSurfaceView's own layer, both at this alpha.
+        float a = OverlayGeometry.PASS_THROUGH_ALPHA;
+        assertTrue("combined " + (1 - (1 - a) * (1 - a)), 1 - (1 - a) * (1 - a) <= 0.8f);
+        assertTrue(a > 0.5f);
     }
 
     @Test public void theStatusTextShowsFramePacingAndLag() {
