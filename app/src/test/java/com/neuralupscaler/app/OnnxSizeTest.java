@@ -26,7 +26,7 @@ public class OnnxSizeTest {
     }
 
     private static byte[] template() throws Exception {
-        File f = new File("app/src/main/assets/models/ArtCNN_C4F16_rgb.onnx");
+        File f = new File("app/src/main/assets/models/ArtCNN_C4F16_luma.onnx");
         assumeTrue(f.isFile());
         return Files.readAllBytes(f.toPath());
     }
@@ -34,10 +34,10 @@ public class OnnxSizeTest {
     @Test public void readsAndRewritesTheShapes() throws Exception {
         byte[] t = template();
         assertArrayEquals(new long[]{1, 3, 400, 720}, OnnxSize.shape(t, false));
-        assertArrayEquals(new long[]{1, 3, 800, 1440}, OnnxSize.shape(t, true));
+        assertArrayEquals(new long[]{1, 1, 800, 1440}, OnnxSize.shape(t, true));     // brightness only
         byte[] r = OnnxSize.withInputSize(t, 1280, 720, 2);
         assertArrayEquals(new long[]{1, 3, 720, 1280}, OnnxSize.shape(r, false));
-        assertArrayEquals(new long[]{1, 3, 1440, 2560}, OnnxSize.shape(r, true));
+        assertArrayEquals(new long[]{1, 1, 1440, 2560}, OnnxSize.shape(r, true));
         assertArrayEquals(t, OnnxSize.withInputSize(t, 720, 400, 2));             // same size: byte for byte the same
     }
 

@@ -12,7 +12,8 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 
 /**
- * Runs an ONNX model (float32, float16 or uint8 input and output, one RGB image in, one RGB image out) with ONNX Runtime.
+ * Runs an ONNX model (float32, float16 or uint8 input and output, one RGB image in, one RGB or brightness image out)
+ * with ONNX Runtime.
  * It asks for the Qualcomm QNN execution provider (Hexagon NPU) and lets ONNX Runtime run any operator the NPU can't
  * on the CPU. If QNN can't be set up at all, the model runs on the CPU. Input and output stay 8-bit at the interface
  * ([ModelRunner]); the conversion to float happens here.
@@ -34,6 +35,8 @@ class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean
     val tileW: Int
     val tileH: Int
     val scale: Int
+    /** Channels of the result: 3 = RGB, 1 = brightness only (NCHW); the GPU adds the colour from the model's input. */
+    val outChannels: Int
     /** One line for the dialog, e.g. "ONNX float16 NCHW [1, 3, 540, 960] -> [1, 3, 1080, 1920]". */
     val description: String
 
@@ -160,11 +163,13 @@ class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean
         val oh: Int
         val ow: Int
         require(lastOutShape.size == 4) { "Expected a 4-D output, got ${lastOutShape.toList()}" }
-        if (nchw) { require(lastOutShape[1] == 3L) { "Output must be RGB, got ${lastOutShape.toList()}" }; oh = lastOutShape[2].toInt(); ow = lastOutShape[3].toInt() }
-        else { require(lastOutShape[3] == 3L) { "Output must be RGB, got ${lastOutShape.toList()}" }; oh = lastOutShape[1].toInt(); ow = lastOutShape[2].toInt() }
+        outChannels = lastOutShape[if (nchw) 1 else 3].toInt()
+        require(outChannels == 3 || (nchw && outChannels == 1)) { "Output must be RGB or brightness only, got ${lastOutShape.toList()}" }
+        oh = lastOutShape[if (nchw) 2 else 1].toInt()
+        ow = lastOutShape[if (nchw) 3 else 2].toInt()
         require(oh % tileH == 0 && ow % tileW == 0 && oh / tileH == ow / tileW) { "Unsupported output shape ${lastOutShape.toList()}" }
         scale = oh / tileH
-        check(probe.size == ow * oh * 3)
+        check(probe.size == ow * oh * outChannels)
         description = "ONNX ${if (u8) "uint8" else if (fp16) "float16" else "float32"} ${if (nchw) "NCHW" else "NHWC"} ${inShape.toList()} -> ${lastOutShape.toList()}"
         if (u8) pinOutputs(probe.size)
     }

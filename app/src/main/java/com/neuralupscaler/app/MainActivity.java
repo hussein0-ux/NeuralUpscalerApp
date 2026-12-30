@@ -274,7 +274,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                         Object model = source;
                         if (artCnn) {   // the bundled model, resized to this video
                             final int[] size = OnnxSize.modelSize(w, h);
-                            model = OnnxSize.withInputSize(readAssetBytes("models/ArtCNN_C4F16_rgb.onnx"), size[0], size[1], 2);
+                            model = OnnxSize.withInputSize(readAssetBytes("models/ArtCNN_C4F16_luma.onnx"), size[0], size[1], 2);
                         }
                         engine = new SrEngine(this, model, true);
                         String slow = engine.realtimeVerdict(w, h, dw, dh, fps);

@@ -41,6 +41,8 @@ final class SrEngine implements AutoCloseable {
     final boolean nchw;
     /** true = int8 model (raw signed bytes go to/from the NPU; the GPU handles the sign). */
     final boolean signed;
+    /** 3 = the model returns RGB; 1 = brightness only (ONNX, NCHW), coloured on the GPU from the model's own input. */
+    final int outChannels;
 
     // Reused across frames: no per-frame allocation.
     private final ByteBuffer inBuf, outBuf;
@@ -136,6 +138,7 @@ final class SrEngine implements AutoCloseable {
             nchw = ort.getNchw();
             signed = false;
             tileW = ort.getTileW(); tileH = ort.getTileH(); scale = ort.getScale();
+            outChannels = ort.getOutChannels();
             // The runner converts float <-> 8-bit itself, so to the GPU passes this is a plain 8-bit model, value = byte / 255.
             inScale = 1f / 255f; inZp = 0; outQScale = 1f / 255f; outQZp = 0;
         } else {
@@ -194,6 +197,7 @@ final class SrEngine implements AutoCloseable {
             if (oH % tileH != 0 || oW % tileW != 0 || oH / tileH != oW / tileW)
                 throw new IllegalArgumentException("Unsupported output shape " + Arrays.toString(os));
             scale = oH / tileH;
+            outChannels = 3;
             if (f32) {
                 inScale = 1f / 255f; inZp = 0; outQScale = 1f / 255f; outQZp = 0; // NpuRunner converts float <-> 8-bit
             } else {
@@ -240,6 +244,7 @@ final class SrEngine implements AutoCloseable {
 
     /** True when a w x h frame is processed as 2..4 native-resolution tiles instead of one rescaled frame. */
     boolean isTiled(int w, int h) {
+        if (outChannels == 1) return false;   // the colour comes from one whole-frame input
         if (!isFullFrame() || w < tileW || h < tileH || (w == tileW && h == tileH)) return false;
         if (TilePolicy.singleTileEnough(w, h, tileW, tileH, scale)) return false;   // one rescaled frame already gives enough pixels
         int n = tilesAlong(w, tileW) * tilesAlong(h, tileH);

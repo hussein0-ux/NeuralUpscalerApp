@@ -14,24 +14,25 @@ from onnxruntime.quantization import CalibrationDataReader, QuantType, quantize
 from onnxruntime.quantization.execution_providers.qnn import get_qnn_qdq_config, qnn_preprocess_model
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from make_rgb_model import H, W, build  # noqa: E402
+from make_luma_model import H, W, build  # noqa: E402
 
 
 def float_io(m):
     """The same wrapper with float 0..1 in and out, which is what the quantiser needs."""
     g = m.graph
+    last = next(n for n in g.node if n.output[0] == "m255").input[0]   # the picture before it becomes 0..255
     nodes = [n for n in g.node if not (n.op_type == "Cast" and n.input[0] in ("image", "clipped"))
              and n.output[0] not in ("rgb", "m255", "rounded", "clipped")]
     for n in nodes:
         for i, name in enumerate(n.input):
             if name == "rgb":
                 n.input[i] = "image"
-    nodes.append(helper.make_node("Clip", ["merged", "w_zero", "w_one"], ["upscaled"]))
+    nodes.append(helper.make_node("Clip", [last, "w_zero", "w_one"], ["upscaled"]))
     inits = [t for t in g.initializer if t.name not in ("w_in", "w_255", "w_half")]
     inits.append(helper.make_tensor("w_one", TensorProto.FLOAT, [], [1.0]))
     graph = helper.make_graph(nodes, g.name,
                               [helper.make_tensor_value_info("image", TensorProto.FLOAT, [1, 3, H, W])],
-                              [helper.make_tensor_value_info("upscaled", TensorProto.FLOAT, [1, 3, 2 * H, 2 * W])], inits)
+                              [helper.make_tensor_value_info("upscaled", TensorProto.FLOAT, [1, 1, 2 * H, 2 * W])], inits)
     out = helper.make_model(graph, opset_imports=m.opset_import)
     out.ir_version = m.ir_version
     onnx.checker.check_model(out)
