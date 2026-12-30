@@ -27,6 +27,14 @@ interface ModelRunner : AutoCloseable {
     val tFlip: Float
 }
 
+/** Which of two NPU power modes to keep, from timed runs of each on this phone. */
+object PowerMode {
+    /** Burst draws more power and makes more heat, so it is kept only when its middle run is at least 5% quicker. */
+    @JvmStatic fun keepBurst(highMs: FloatArray, burstMs: FloatArray): Boolean = median(burstMs) <= median(highMs) * 0.95f
+
+    @JvmStatic fun median(ms: FloatArray): Float = ms.sortedArray()[ms.size / 2]
+}
+
 /** Which file format a model is in, from its first bytes (a picked file's name is not always known). */
 object ModelFormat {
     /** TFLite flatbuffers carry the identifier "TFL3" at bytes 4..7. */

@@ -276,9 +276,14 @@ final class SrEngine implements AutoCloseable {
     /** Where the time goes, for a model that is too slow: backend, size, and NPU/CPU time per operator. */
     String whereTimeGoes() {
         if (!(npu instanceof OrtRunner)) return "";
-        final String s = "Model " + tileW + "x" + tileH + " on " + backend + "\n" + ((OrtRunner) npu).profile();
+        final String s = "Model " + tileW + "x" + tileH + " on " + backend + "\n" + powerNote() + ((OrtRunner) npu).profile();
         android.util.Log.i("NeuralUpscaler", s);
         return "\n\n" + s;
+    }
+    /** The NPU power modes measured at load, as a line of its own; empty when not on the NPU. */
+    String powerNote() {
+        final String n = npu instanceof OrtRunner ? ((OrtRunner) npu).getPowerNote() : "";
+        return n.isEmpty() ? "" : n + "\n";
     }
     float inQScale() { return inScale == 0f ? 1f / 255f : inScale; }
     int inQZp() { return inZp; }

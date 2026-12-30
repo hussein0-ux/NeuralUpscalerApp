@@ -55,6 +55,12 @@ class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean
     private var pinned: List<Pair<ByteBuffer, OnnxTensor>> = emptyList()
     private var pinnedNext = 0
 
+    // Sent with every run once [choosePowerMode] has picked the quicker NPU mode; null on the CPU.
+    private var runOptions: OrtSession.RunOptions? = null
+    /** What the two NPU power modes measured, for the dialogs; empty on the CPU. */
+    var powerNote = ""
+        private set
+
     @Volatile override var tWrite = 0f
     @Volatile override var tRun = 0f
     @Volatile override var tRead = 0f
@@ -95,7 +101,7 @@ class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean
                 zeros.rewind()
                 val tensor = if (type == OnnxJavaType.FLOAT) OnnxTensor.createTensor(env, zeros.asFloatBuffer(), inShape)
                     else OnnxTensor.createTensor(env, zeros, inShape, type)
-                tensor.use { t -> s.run(mapOf(inputName to t)).close() }
+                tensor.use { t -> s.run(mapOf(inputName to t), runOptions).close() }
             }
             val file = java.io.File(s.endProfiling())
             val text = file.readText()
@@ -172,6 +178,44 @@ class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean
         check(probe.size == ow * oh * outChannels)
         description = "ONNX ${if (u8) "uint8" else if (fp16) "float16" else "float32"} ${if (nchw) "NCHW" else "NHWC"} ${inShape.toList()} -> ${lastOutShape.toList()}"
         if (u8) pinOutputs(probe.size)
+        if (npuUsed) choosePowerMode()
+    }
+
+    private fun perfMode(mode: String) = OrtSession.RunOptions().apply { addRunConfigEntry("qnn.htp_perf_mode", mode) }
+
+    /**
+     * Times a few runs in "high_performance" and in "burst" and keeps the quicker (see [PowerMode]). The first run after a
+     * switch is not counted. If the phone refuses the option, runs go on as before.
+     */
+    private fun choosePowerMode() {
+        var high: OrtSession.RunOptions? = null
+        var burst: OrtSession.RunOptions? = null
+        try {
+            val frame = ByteArray(inElems)
+            fun time(options: OrtSession.RunOptions): FloatArray {
+                runOptions = options
+                runReused(frame)
+                return FloatArray(5) {
+                    val t = System.nanoTime()
+                    runReused(frame)
+                    (System.nanoTime() - t) / 1e6f
+                }
+            }
+            val h = perfMode("high_performance").also { high = it }
+            val b = perfMode("burst").also { burst = it }
+            val highMs = time(h)
+            val burstMs = time(b)
+            val useBurst = PowerMode.keepBurst(highMs, burstMs)
+            runOptions = if (useBurst) b else h
+            (if (useBurst) h else b).close()
+            powerNote = String.format(java.util.Locale.US, "burst %.1f ms, normal %.1f ms: %s used",
+                PowerMode.median(burstMs), PowerMode.median(highMs), if (useBurst) "burst" else "normal")
+        } catch (t: Throwable) {
+            android.util.Log.w("NeuralUpscaler", "NPU power mode not switched: ${t.message}")
+            runOptions = null
+            high?.close()
+            burst?.close()
+        }
     }
 
     /**
@@ -204,7 +248,7 @@ class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean
         val (buffer, output) = pinned[pinnedNext]
         OnnxTensor.createTensor(env, inBytes, inShape, OnnxJavaType.UINT8).use { tensor ->
             val t1 = System.nanoTime()
-            session.run(mapOf(inputName to tensor), mapOf(outputName to output)).close()
+            session.run(mapOf(inputName to tensor), emptySet(), mapOf(outputName to output), runOptions).close()
             tWrite = (t1 - t0) / 1e6f
             tRun = (System.nanoTime() - t1) / 1e6f
             tRead = 0f
@@ -239,7 +283,7 @@ class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean
         }
         val t1 = System.nanoTime()
         return tensor.use {
-            session.run(mapOf(inputName to tensor)).use { result ->
+            session.run(mapOf(inputName to tensor), runOptions).use { result ->
                 val t2 = System.nanoTime()
                 val out = result.get(0) as OnnxTensor
                 lastOutShape = (out.info as TensorInfo).shape
@@ -274,6 +318,7 @@ class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean
 
     override fun close() {
         pinned.forEach { it.second.close() }
+        runOptions?.close()
         try { session.close() } catch (_: Throwable) {}
     }
 }

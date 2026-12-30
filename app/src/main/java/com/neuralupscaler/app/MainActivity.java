@@ -310,7 +310,8 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                             else
                                 t += String.format(Locale.US, "\nSINGLE TILE: frame rescaled to %dx%d first", ok.tileW, ok.tileH);
                         }
-                        final String readyMsg = String.format(Locale.US, "Neural ready: %dx, %s\n%s", ok.scale, ok.backend, ok.modelInfo) + t;
+                        final String readyMsg = String.format(Locale.US, "Neural ready: %dx, %s\n%s", ok.scale, ok.backend, ok.modelInfo) + t
+                                + "\n" + ok.powerNote();
                         glView.queueEvent(() -> {
                             if (token != modelLoadToken) { ok.close(); return; }   // the user chose something else meanwhile
                             SrEngine old = renderer.getNeuralEngine();
@@ -324,8 +325,9 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
                                 saveSettings();
                                 syncSettingsUi();
                                 if (artCnn) {   // reloads on every change of video size, so no dialog
-                                    Toast.makeText(this, String.format(Locale.US, "ArtCNN ready: %dx%d on %s, %.1f ms a frame",
-                                            ok.tileW, ok.tileH, ok.backend, ok.benchmarkFullFrameMs()), Toast.LENGTH_LONG).show();
+                                    // two short lines: Android cuts a longer toast off
+                                    Toast.makeText(this, String.format(Locale.US, "ArtCNN %dx%d: %.1f ms a frame on %s\n%s", ok.tileW, ok.tileH,
+                                            ok.benchmarkFullFrameMs(), ok.backend.startsWith("NPU") ? "NPU" : "CPU", ok.powerNote()).trim(), Toast.LENGTH_LONG).show();
                                     return;
                                 }
                                 android.widget.TextView tv = new android.widget.TextView(this);
