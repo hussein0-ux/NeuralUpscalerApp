@@ -1781,9 +1781,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     }
 
     /** Checks the NPU output size, uploads the uint8 RGB result into {@code rgbTex} (creating it when the size changes). */
-    private void uploadNpuResult(SrEngine eng, byte[] res, int ow, int oh, int texH) {
-        if (res.length != ow * oh * 3)
-            throw new IllegalStateException("Unexpected output size " + res.length + " vs " + (ow * oh * 3));
+    private void uploadNpuResult(SrEngine eng, ByteBuffer res, int ow, int oh, int texH) {
+        if (res.remaining() != ow * oh * 3)
+            throw new IllegalStateException("Unexpected output size " + res.remaining() + " vs " + (ow * oh * 3));
 
         // 5) upload uint8 RGB straight to a texture
         if (rgbTex == 0 || rgbTexW != ow || rgbTexH != texH) {
@@ -1802,16 +1802,23 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
             rgbTexW = ow; rgbTexH = texH;
-            rgbUpload = ByteBuffer.allocateDirect(ow * oh * 3);
         }
-        rgbUpload.clear();
-        rgbUpload.put(res);
-        rgbUpload.flip();
+        final ByteBuffer pixels = glReady(res);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
-        GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, ow, texH, upFmt(eng), upType(eng), rgbUpload);
+        GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, ow, texH, upFmt(eng), upType(eng), pixels);
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4);
         rgbValid = true;
+    }
+
+    /** The result as GL can read it from position 0: the runner's own direct buffer as it is, a heap array copied. */
+    private ByteBuffer glReady(ByteBuffer res) {
+        if (res.isDirect()) return res;
+        if (rgbUpload == null || rgbUpload.capacity() < res.remaining()) rgbUpload = ByteBuffer.allocateDirect(res.remaining());
+        rgbUpload.clear();
+        rgbUpload.put(res.duplicate());
+        rgbUpload.flip();
+        return rgbUpload;
     }
 
     /**
@@ -1876,7 +1883,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                 // 4) one frame ahead: collect the previous frame's result (normally finished long ago), then send this frame.
                 //    The screen shows the newest finished result, so a model that takes 26-29 ms holds a 41.7 ms frame interval.
                 //    The picture lags the source by one frame. A late result repeats the last picture instead of dropping to GSR.
-                byte[] res = null;
+                ByteBuffer res = null;
                 if (npuPending != 0) {
                     float elapsed = (System.nanoTime() - t0) / 1e6f;
                     long wait = (long) Math.max(0f, neuralBudgetMs * 1.35f - elapsed);
@@ -1975,13 +1982,12 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     }
 
     /** Writes the core of one tile's NPU output into the big output texture. */
-    private void uploadTile(SrEngine eng, byte[] res, int tx, int ty, int[] xs, int[] ys, int[] bx, int[] by, int oh) {
+    private void uploadTile(SrEngine eng, ByteBuffer res, int tx, int ty, int[] xs, int[] ys, int[] bx, int[] by, int oh) {
         final int sc = eng.scale, tileOW = eng.tileW * sc, tileOH = eng.tileH * sc;
         final int skipX = (bx[tx] - xs[tx]) * sc, skipY = (by[ty] - ys[ty]) * sc;
         final int cw = (bx[tx + 1] - bx[tx]) * sc, ch = (by[ty + 1] - by[ty]) * sc;
         final int dstX = bx[tx] * sc, dstY = by[ty] * sc;
-        rgbUpload.clear();
-        rgbUpload.put(res);
+        final ByteBuffer pixels = glReady(res);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rgbTex);
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, tileOW);
@@ -1990,12 +1996,12 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         if (eng.nchw) {
             final int plane = tileOW * tileOH;
             for (int c = 0; c < 3; c++) {
-                rgbUpload.position(c * plane);
-                GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, dstX, c * oh + dstY, cw, ch, upFmt(eng), upType(eng), rgbUpload);
+                pixels.position(c * plane);
+                GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, dstX, c * oh + dstY, cw, ch, upFmt(eng), upType(eng), pixels);
             }
         } else {
-            rgbUpload.position(0);
-            GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, dstX, dstY, cw, ch, upFmt(eng), upType(eng), rgbUpload);
+            pixels.position(0);
+            GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, dstX, dstY, cw, ch, upFmt(eng), upType(eng), pixels);
         }
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0);
         GLES30.glPixelStorei(GLES30.GL_UNPACK_SKIP_PIXELS, 0);
@@ -2041,8 +2047,6 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
                     rgbTexW = ow; rgbTexH = texH;
                 }
-                if (rgbUpload == null || rgbUpload.capacity() != tileOutBytes) rgbUpload = ByteBuffer.allocateDirect(tileOutBytes);
-
                 // tiles run back to back; allow up to ~95% of the frame interval (neuralBudgetMs is 70% of it)
                 final long deadline = t0 + (long) (neuralBudgetMs * 1.35f * 1e6f);
                 final long seq0 = frameSeq + 1;
@@ -2054,10 +2058,10 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
                     final int tx = k % nx, ty = k / nx;
                     if (k + 1 < n) packTile(eng, xs[(k + 1) % nx], ys[(k + 1) / nx], packW, packH); // overlaps NPU work on tile k
                     long left = (deadline - System.nanoTime()) / 1_000_000L;
-                    byte[] res = pipe.await(seq0 + k, Math.max(2L, left));
+                    ByteBuffer res = pipe.await(seq0 + k, Math.max(2L, left));
                     if (res == null) { fail = true; break; }
-                    if (res.length != tileOutBytes)
-                        throw new IllegalStateException("Unexpected tile output size " + res.length + " vs " + tileOutBytes);
+                    if (res.remaining() != tileOutBytes)
+                        throw new IllegalStateException("Unexpected tile output size " + res.remaining() + " vs " + tileOutBytes);
                     uploadTile(eng, res, tx, ty, xs, ys, bx, by, oh);
                     if (k + 1 < n && !pipe.submit(packBuf, seq0 + k + 1)) fail = true;
                 }

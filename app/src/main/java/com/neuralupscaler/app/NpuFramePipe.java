@@ -13,7 +13,7 @@ final class NpuFramePipe implements AutoCloseable {
     private final Object lock = new Object();
     private boolean busy, hasInput, closed;
     private long inSeq, doneSeq;
-    private byte[] result;
+    private ByteBuffer result;
     private volatile float npuMs;
     private volatile Throwable error;
     private final Thread thread;
@@ -43,7 +43,7 @@ final class NpuFramePipe implements AutoCloseable {
     }
 
     /** GL thread. Waits for the result of {@code seq}; returns null on timeout or failure. */
-    byte[] await(long seq, long timeoutMs) {
+    ByteBuffer await(long seq, long timeoutMs) {
         long end = System.nanoTime() + timeoutMs * 1_000_000L;
         synchronized (lock) {
             while (doneSeq != seq && !closed && error == null) {
@@ -69,7 +69,7 @@ final class NpuFramePipe implements AutoCloseable {
             }
             try {
                 long t0 = System.nanoTime();
-                byte[] out = runner.run(inArr);
+                ByteBuffer out = runner.runReused(inArr);
                 npuMs = (System.nanoTime() - t0) / 1e6f;
                 synchronized (lock) { result = out; doneSeq = seq; busy = false; lock.notifyAll(); }
             } catch (Throwable t) {

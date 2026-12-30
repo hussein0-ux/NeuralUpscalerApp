@@ -1,5 +1,7 @@
 package com.neuralupscaler.app
 
+import java.nio.ByteBuffer
+
 /**
  * Runs one model input on some backend. Every runner speaks the same language to the rest of the app: a tile of
  * model-layout bytes in (RGB, NHWC or NCHW), the same layout out. Runners for float models convert to and from
@@ -8,6 +10,12 @@ package com.neuralupscaler.app
 interface ModelRunner : AutoCloseable {
     /** One inference. Input and output are bytes in the model's layout, three channels. */
     fun run(tile: ByteArray): ByteArray
+
+    /**
+     * Like [run] for the frame loop: the result, read from position 0, may be a buffer the runner owns.
+     * It stays valid through the next call and is overwritten by the one after that.
+     */
+    fun runReused(tile: ByteArray): ByteBuffer = ByteBuffer.wrap(run(tile))
 
     /** Redeclared so Java callers don't have to catch Exception (AutoCloseable.close() declares it). */
     override fun close()

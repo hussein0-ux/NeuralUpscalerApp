@@ -45,6 +45,12 @@ class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean
     private val inArray: FloatArray
     private var outArray = FloatArray(0)
     private var lastOutShape = LongArray(0) // from the latest run; declared before init, which runs the model once
+    private val outputName: String
+
+    // [runReused] has ONNX Runtime write straight into these, so a result is not copied on its way to the GPU.
+    // Two, used in turn: the caller is still uploading one while the next run fills the other.
+    private var pinned: List<Pair<ByteBuffer, OnnxTensor>> = emptyList()
+    private var pinnedNext = 0
 
     @Volatile override var tWrite = 0f
     @Volatile override var tRun = 0f
@@ -119,6 +125,7 @@ class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean
             "The ONNX model must have exactly one input and one output, got ${session.numInputs} and ${session.numOutputs}"
         }
         inputName = session.inputNames.first()
+        outputName = session.outputNames.first()
         val inInfo = session.inputInfo.values.first().info as? TensorInfo
             ?: throw IllegalArgumentException("The ONNX input is not a tensor")
         val outInfo = session.outputInfo.values.first().info as? TensorInfo
@@ -159,6 +166,47 @@ class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean
         scale = oh / tileH
         check(probe.size == ow * oh * 3)
         description = "ONNX ${if (u8) "uint8" else if (fp16) "float16" else "float32"} ${if (nchw) "NCHW" else "NHWC"} ${inShape.toList()} -> ${lastOutShape.toList()}"
+        if (u8) pinOutputs(probe.size)
+    }
+
+    /**
+     * Sets up the pinned outputs and checks both against an ordinary run on this device. If ONNX Runtime refuses them
+     * or the pictures differ, [runReused] keeps using the copying path.
+     */
+    private fun pinOutputs(size: Int) {
+        try {
+            val shape = lastOutShape
+            pinned = List(2) {
+                val b = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder())
+                b to OnnxTensor.createTensor(env, b, shape, OnnxJavaType.UINT8)
+            }
+            val test = ByteArray(inElems) { (it % 251).toByte() }
+            val want = ByteBuffer.wrap(run(test))
+            check(runReused(test) == want && runReused(test) == want) { "pinned outputs differ" }
+        } catch (t: Throwable) {
+            android.util.Log.w("NeuralUpscaler", "Pinned outputs not used: ${t.message}")
+            pinned.forEach { it.second.close() }
+            pinned = emptyList()
+        }
+    }
+
+    override fun runReused(tile: ByteArray): ByteBuffer {
+        if (pinned.isEmpty()) return ByteBuffer.wrap(run(tile))
+        val t0 = System.nanoTime()
+        inBytes.clear()
+        inBytes.put(tile, 0, inElems)
+        inBytes.rewind()
+        val (buffer, output) = pinned[pinnedNext]
+        OnnxTensor.createTensor(env, inBytes, inShape, OnnxJavaType.UINT8).use { tensor ->
+            val t1 = System.nanoTime()
+            session.run(mapOf(inputName to tensor), mapOf(outputName to output)).close()
+            tWrite = (t1 - t0) / 1e6f
+            tRun = (System.nanoTime() - t1) / 1e6f
+            tRead = 0f
+        }
+        pinnedNext = 1 - pinnedNext
+        buffer.rewind()
+        return buffer
     }
 
     override fun run(tile: ByteArray): ByteArray {
@@ -220,6 +268,7 @@ class OrtRunner(ctx: Context, private val modelBytes: ByteArray, useNpu: Boolean
     }
 
     override fun close() {
+        pinned.forEach { it.second.close() }
         try { session.close() } catch (_: Throwable) {}
     }
 }

@@ -291,7 +291,7 @@ final class SrEngine implements AutoCloseable {
         long[] t = new long[5];
         for (int i = 0; i < 5; i++) {            // run 0 = warm-up
             long s0 = System.nanoTime();
-            npu.run(in);
+            npu.runReused(in);     // the path the frame loop uses
             t[i] = System.nanoTime() - s0;
         }
         Arrays.sort(t, 1, 5);
