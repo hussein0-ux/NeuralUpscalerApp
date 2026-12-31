@@ -61,9 +61,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             + "  if (m < 1.5) return -0.5 * edgeD(T(-3.0 * ax), T(-2.0 * ax), T(-1.0 * ax), c, s);\n"
             + "  if (m > 5.5) return 0.5 * edgeD(c, T(ax), T(2.0 * ax), T(3.0 * ax), s);\n"
             + "  return vec3(0.0);\n}\n"
+            + "vec3 mn; vec3 mx;\n"   // colour range of this pixel and the eight touching it, for the temporal blend
             + "void tap(vec2 o, float ws, float lc, float k, inout vec3 acc, inout float wsum) {\n"
             + "  vec3 t = texture2D(uTex, vUv + o * uTexel).rgb;\n"
             + "  float d = luma(t) - lc;\n"
+            + "  if (ws > 0.6) { mn = min(mn, t); mx = max(mx, t); }\n"
             + "  float w = ws * exp(d * d * k);\n"
             + "  acc += t * w; wsum += w;\n}\n"
             // Temporal motion search helpers: luma of the history, and the summed absolute luma difference between this frame's
@@ -75,6 +77,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             + "void main() {\n"
             + "  vec3 c = texture2D(uTex, vUv).rgb;\n"
             + "  float lc = luma(c);\n"
+            + "  mn = c; mx = c;\n"
             + "  float sigma = 0.02 + 0.10 * uStrength;\n"
             + "  float k = -1.0 / (2.0 * sigma * sigma);\n"
             + "  vec3 acc = c; float wsum = 1.0;\n"
@@ -94,6 +97,8 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             // 5-tap luma cross matches this frame best is used; offset 0 wins unless another is clearly better (0.04), so flat noise
             // is not matched to noise. Slow motion is averaged along its path instead of skipped. The weight falls with the mean
             // difference (scene cuts) and with the absolute difference (a misaligned edge would blur). Same maths as TemporalMotionTest.
+            // Faster motion than the search reaches is never matched, so the history is also held inside the colour range of the
+            // neighbouring pixels: what does not belong there cannot smear into the picture.
             + "  if (uTemporal > 0.0) {\n"
             + "    vec2 hp = gl_FragCoord.xy * uTexel;\n"
             + "    vec4 cur = vec4(lc, luma(T(vec2(1.0, 0.0))), luma(T(vec2(-1.0, 0.0))), luma(T(vec2(0.0, 1.0))));\n"
@@ -106,10 +111,10 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             + "      float a = patchSad(q, cur, cur4);\n"
             + "      if (a + 0.04 < bestCost) { bestCost = a + 0.04; sad = a; hq = q; }\n"
             + "    }\n"
-            + "    vec3 h = texture2D(uHist, hq).rgb;\n"
+            + "    vec3 h = clamp(texture2D(uHist, hq).rgb, mn, mx);\n"
             + "    float hm = luma(h) + hLuma(hq + vec2(uTexel.x, 0.0)) + hLuma(hq - vec2(uTexel.x, 0.0)) + hLuma(hq + vec2(0.0, uTexel.y)) + hLuma(hq - vec2(0.0, uTexel.y));\n"
             + "    float d = (cm - hm) * 0.2;\n"
-            + "    s = mix(s, h, uTemporal * 0.85 * exp(-d * d * 555.5556) * (1.0 - smoothstep(0.15, 0.40, sad)));\n"
+            + "    s = mix(s, h, uTemporal * 0.85 * exp(-d * d * 1111.1111) * (1.0 - smoothstep(0.10, 0.25, sad)));\n"
             + "  }\n"
             + "  gl_FragColor = vec4(s, 1.0);\n}\n";
     private static final String UP_VERT_BODY = "layout(location = 0) in vec2 aPos;\nlayout(location = 1) in vec2 aUv;\nout highp vec4 in_TEXCOORD0;\nvoid main() {\n  gl_Position = vec4(aPos, 0.0, 1.0);\n  in_TEXCOORD0 = vec4(aUv, 0.0, 0.0);\n}";

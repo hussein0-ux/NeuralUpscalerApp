@@ -12,7 +12,7 @@ import org.junit.Test
  * (the shader does the same with a 5-tap cross and a 3x3 offset grid):
  *  - candidates: history offsets 0 and +-STEP; offset 0 wins unless another is cheaper by PENALTY
  *  - cost: summed absolute luma difference over the patch (centre, +1, -1)
- *  - weight: amt * 0.85 * exp(-d^2 * 555.5556) * (1 - smoothstep(0.15, 0.40, sad)), d = mean patch difference
+ *  - weight: amt * 0.85 * exp(-d^2 * 1111.1111) * (1 - smoothstep(0.10, 0.25, sad)), d = mean patch difference
  */
 class TemporalMotionTest {
     private val STEP = 2
@@ -43,7 +43,7 @@ class TemporalMotionTest {
         val cm = at(cur, x) + at(cur, x + 1) + at(cur, x - 1)
         val hm = at(hist, hx) + at(hist, hx + 1) + at(hist, hx - 1)
         val d = (cm - hm) * (1f / 3f)
-        return amt * 0.85f * exp(-d * d * 555.5556f) * (1f - smoothstep(0.15f, 0.40f, sad))
+        return amt * 0.85f * exp(-d * d * 1111.1111f) * (1f - smoothstep(0.10f, 0.25f, sad))
     }
 
     private fun edge(n: Int, at: Int, lo: Float = 0.2f, hi: Float = 0.8f) = FloatArray(n) { if (it < at) lo else hi }
