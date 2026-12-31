@@ -275,6 +275,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     private int surfW, surfH;
 
     private volatile int mode = MODE_GSR;
+    private volatile int heat;   // HeatGuard level: first the effects stop, then AI upscaling
     private volatile float sharp = 0.8f;
     private volatile int srcW, srcH;
     private volatile int outW, outH;
@@ -344,6 +345,9 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         quad.put(QUAD).position(0);
         Matrix.setIdentityM(texMat, 0);
     }
+
+    /** What the phone's temperature allows (a HeatGuard level), any thread. The user's settings are left as they are. */
+    public void setHeat(int level) { heat = level; view.requestRender(); }
 
     public void setMode(int m) { mode = m; shaderFailed = false; shaderProblem = null; view.requestRender(); }
     /** Returns (once) why a neural shader preset was switched off, or null. */
@@ -725,6 +729,11 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
         GLES20.glViewport(0, 0, surfW, surfH);
         int m = mode;
+        if (heat >= HeatGuard.NO_AI && (m == MODE_NEURAL || isShader(m))) {
+            npuPending = 0; rgbValid = false;   // a result left over from before would flash up when AI comes back
+            missStreak = 0; neuralSlowCount = 0; neuralEma = 0f;   // and hot-phone timings would count against it
+            m = progGsr != 0 ? MODE_GSR : MODE_BICUBIC;
+        }
 
         if (interp) { drawInterp(newFrame, pairOk, m); return; }
 
@@ -742,7 +751,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
 
     /** Full-frame or tiled neural draw. With parallax on, the result goes to a texture first so it can be warped. */
     private boolean drawNeuralWhole(boolean newFrame) {
-        final boolean warp = depthRunner != null && !compare;
+        final boolean warp = depthRunner != null && !compare && heat < HeatGuard.NO_EFFECTS;
         if (warp) { captureSlot = 0; srValid[0] = false; }
         final boolean drawn;
         try {
@@ -860,6 +869,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     /** Screen-space effects (look.frag), 0..1 each, in the order of LookSettings.FX_KEYS. */
     public void setFx(float[] amounts) { this.fx = amounts.clone(); view.requestRender(); }
     private boolean fxOn() {
+        if (heat >= HeatGuard.NO_EFFECTS) return false;
         for (float v : fx) if (v > 0f) return true;
         return false;
     }
@@ -894,7 +904,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, useB ? lutB.tex : 0);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lookTex);
-        final float[] effects = fx;
+        final float[] effects = heat >= HeatGuard.NO_EFFECTS ? new float[FX_UNIFORMS.length] : fx;
         final boolean bloom = effects[FX_BLOOM] > 0f;
         if (bloom) GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D);
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, bloom ? GLES20.GL_LINEAR_MIPMAP_LINEAR : GLES20.GL_LINEAR);
@@ -975,7 +985,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
             motionGate = runner == null ? null : new ParallaxMath.MotionGate();
             lastThumb = null;
         }
-        if (runner == null || compare) return;
+        if (runner == null || compare || heat >= HeatGuard.NO_EFFECTS) return;
         if (progCapture == 0) progCapture = build("#version 300 es\n" + UP_VERT_BODY, CAPTURE_FRAG);
         if (progCapture == 0) return;
         if (depthCapFbo == 0) {
@@ -1124,7 +1134,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
         syncDepth();
         final float s = motionGate == null ? parStrength : parStrength * motionGate.strength();
         final boolean lit = structure > 0f || tone > 0f;
-        if (progPar == 0 || compare || (s <= 0.001f && !lit) || depthTex == 0 || w <= 0 || h <= 0) return tex;
+        if (progPar == 0 || compare || heat >= HeatGuard.NO_EFFECTS || (s <= 0.001f && !lit) || depthTex == 0 || w <= 0 || h <= 0) return tex;
         if (parFbo == 0 || parW != w || parH != h) {
             if (parFbo != 0) { GLES20.glDeleteFramebuffers(1, new int[]{parFbo}, 0); GLES20.glDeleteTextures(1, new int[]{parTex}, 0); parFbo = 0; parTex = 0; }
             try {
@@ -1244,7 +1254,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     // so output runs at 2x with one frame of display delay. If the flow isn't ready in time the generated frame is skipped.
     // ---------------------------------------------------------------------------------------------------
     private boolean interpActive(int sw, int sh) {
-        if (!interpWanted) { if (flow != null) { flow.close(); flow = null; } return false; }
+        if (!interpWanted || heat >= HeatGuard.NO_EFFECTS) { if (flow != null) { flow.close(); flow = null; } return false; }
         if (mode == MODE_NEURAL && neuralEngine != null && neuralReady && !neuralEngine.isFullFrame()) return false;
         if (dtMs > 0f && (dtMs < 18f || dtMs > 100f)) return false; // already >= ~55 fps, or too slow to bridge
         final int fw = Math.max(8, Math.min(FLOW_W, sw & ~3));
@@ -1590,7 +1600,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     /** Hands a small copy of the newest source frame to the face worker when it is idle. Runs on the GL thread. */
     private void captureFaces() {
         final FaceRestorer fr = faces;
-        if (fr == null || faceAmt <= 0f || compare || faceProgFailed || fboW <= 0 || fboH <= 0 || fr.hasFailed() || !fr.wantsFrame()) return;
+        if (fr == null || faceAmt <= 0f || heat >= HeatGuard.NO_EFFECTS || compare || faceProgFailed || fboW <= 0 || fboH <= 0 || fr.hasFailed() || !fr.wantsFrame()) return;
         if (progFace == 0) {
             progFace = build("#version 300 es\n" + UP_VERT_BODY, FACE_FRAG);
             if (progFace == 0) { faceProgFailed = true; return; }
@@ -1656,7 +1666,7 @@ public class UpscaleRenderer implements GLSurfaceView.Renderer, SurfaceTexture.O
     /** Draws the restored-face detail into whatever target is bound (the look target or the screen). */
     private void drawFaces() {
         final FaceRestorer fr = faces;
-        if (fr == null || faceAmt <= 0f || progFace == 0 || compare || surfW <= 0 || surfH <= 0) return;
+        if (fr == null || faceAmt <= 0f || heat >= HeatGuard.NO_EFFECTS || progFace == 0 || compare || surfW <= 0 || surfH <= 0) return;
         final long shownClock = faceClock - (long) (pictureLagMs * 1e6f);
         final java.util.List<FaceTracks.Face> list = fr.snapshot(shownClock);
         if (list.isEmpty()) return;

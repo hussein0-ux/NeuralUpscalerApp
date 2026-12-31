@@ -89,6 +89,7 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
     private int openToken;   // a newer open cancels the result of an older, slower probe
     private SharedPreferences prefs;
     private ParallaxController parallax;
+    private HeatWatch heatWatch;
     private ExoPlayer player;
     private GLSurfaceView glView;
     private UpscaleRenderer renderer;
@@ -424,6 +425,10 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         glView.setEGLContextClientVersion(3);
         renderer = new UpscaleRenderer(this, glView, this);
         glView.setRenderer(renderer);
+        heatWatch = new HeatWatch(this, level -> {
+            renderer.setHeat(level);
+            Toast.makeText(this, HeatGuard.message(level), Toast.LENGTH_LONG).show();
+        });
         glView.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
         parallax = new ParallaxController(this, renderer, glView, prefs);
         createPlayer();
@@ -457,11 +462,13 @@ public class MainActivity extends AppCompatActivity implements UpscaleRenderer.C
         glView.onResume();
         parallax.resume();
         handler.post(tick);
+        heatWatch.start();
     }
 
     @Override
     protected void onPause() {
         handler.removeCallbacks(tick);
+        heatWatch.stop();
         saveLast();
         saveSettings();
         if (player != null) {

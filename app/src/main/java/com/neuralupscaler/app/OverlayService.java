@@ -47,6 +47,8 @@ public final class OverlayService extends Service implements UpscaleRenderer.Cal
     private UpscaleRenderer renderer;
     private MediaProjection projection;
     private VirtualDisplay display;
+    private HeatWatch heatWatch;
+    private String heatLine = "";
     private int scalePercent = 100, captureW, captureH, dpi;
     private boolean userHidden, capturedAppVisible = true, stopping;
 
@@ -55,7 +57,7 @@ public final class OverlayService extends Service implements UpscaleRenderer.Cal
             if (renderer != null && hud != null) {
                 String pacing = renderer.diagReport("").split("\n")[0];
                 hud.setText(OverlayGeometry.hud(pacing, renderer.captureLagMs) + "\n" + OverlayGeometry.status(
-                        renderer.framesIn, renderer.framesDrawn, captureW, captureH, display != null, capturedAppVisible));
+                        renderer.framesIn, renderer.framesDrawn, captureW, captureH, display != null, capturedAppVisible) + heatLine);
             }
             main.postDelayed(this, HUD_INTERVAL_MS);
         }
@@ -125,6 +127,11 @@ public final class OverlayService extends Service implements UpscaleRenderer.Cal
         params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         windowManager.addView(root, params);
         main.post(hudTick);
+        heatWatch = new HeatWatch(this, level -> {
+            renderer.setHeat(level);
+            heatLine = level == HeatGuard.NORMAL ? "" : "\n" + HeatGuard.message(level);
+        });
+        heatWatch.start();
     }
 
     /** The player's saved look, read once when the overlay starts. */
@@ -195,6 +202,7 @@ public final class OverlayService extends Service implements UpscaleRenderer.Cal
         if (!stopping) {
             stopping = true;
             main.removeCallbacks(hudTick);
+            if (heatWatch != null) heatWatch.stop();
             if (display != null) display.release();
             if (projection != null) projection.stop();
             if (root != null && windowManager != null) {
