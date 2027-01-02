@@ -1,0 +1,21 @@
+! Small built-in list, used until the full lists have been downloaded.
+||doubleclick.net^
+||googlesyndication.com^
+||googleadservices.com^
+||adservice.google.com^
+||google-analytics.com^
+||popads.net^
+||popcash.net^
+||propellerads.com^
+||exoclick.com^
+||juicyads.com^
+||trafficjunky.net^
+||clickadu.com^
+||onclickads.net^
+||hilltopads.net^
+||a-ads.com^
+||admaven.com^
+||adsterra.com^
+||adnxs.com^
+||taboola.com^
+||outbrain.com^
